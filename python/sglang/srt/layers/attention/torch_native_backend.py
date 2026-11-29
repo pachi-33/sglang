@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import torch
+from torch.nn.attention.bias import causal_lower_right
 from torch.nn.functional import scaled_dot_product_attention
 
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -65,7 +66,6 @@ class TorchNativeAttnBackend(AttentionBackend):
         req_to_token: torch.Tensor,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
-        extend_prefix_lens: torch.Tensor,
         extend_seq_lens: torch.Tensor,
         encoder_lens: Optional[torch.Tensor] = None,
         scaling=None,
@@ -85,7 +85,6 @@ class TorchNativeAttnBackend(AttentionBackend):
             req_pool_indices: [num_seqs]
             encoder_lens: [num_seqs] or None
             seq_lens: [num_seqs]
-            extend_prefix_lens: [num_seqs]
             extend_seq_lens: [num_seqs]
             scaling: float or None
             enable_gqa: bool
@@ -96,19 +95,17 @@ class TorchNativeAttnBackend(AttentionBackend):
             output: [num_tokens, num_heads, head_size]
         """
 
-        assert seq_lens.shape[0] == extend_prefix_lens.shape[0]
         assert seq_lens.shape[0] == extend_seq_lens.shape[0]
 
         # [num_tokens, num_heads, head_size] -> [num_heads, num_tokens, head_size]
         query = query.movedim(0, query.dim() - 2)
 
-        start_q, start_kv = 0, 0
+        start_q = 0
         for seq_idx in range(seq_lens.shape[0]):
             # TODO: this loop process a sequence per iter, this is inefficient.
             # Need optimize the performance later.
 
             extend_seq_len_q = extend_seq_lens[seq_idx]
-            prefill_seq_len_q = extend_prefix_lens[seq_idx]
 
             seq_len_kv = seq_lens[seq_idx]
             end_q = start_q + extend_seq_len_q
@@ -123,13 +120,6 @@ class TorchNativeAttnBackend(AttentionBackend):
                 start_kv = 0
                 end_kv = start_kv + seq_len_kv
             per_req_query = query[:, start_q:end_q, :]
-            per_req_query_redudant = torch.empty(
-                (per_req_query.shape[0], seq_len_kv, per_req_query.shape[2]),
-                dtype=per_req_query.dtype,
-                device=per_req_query.device,
-            )
-
-            per_req_query_redudant[:, prefill_seq_len_q:, :] = per_req_query
 
             # get key and value from cache. per_req_tokens contains the kv cache
             # index for each token in the sequence.
@@ -143,32 +133,36 @@ class TorchNativeAttnBackend(AttentionBackend):
                 per_req_key = per_req_key.to(per_req_query.dtype)
                 per_req_value = per_req_value.to(per_req_query.dtype)
 
+            q_len = per_req_query.size(-2)
+            kv_len = per_req_key.size(-2)
             attn_mask = None
-            is_causal = causal
             if sliding_window_size is not None and sliding_window_size > -1:
                 attn_mask = self._make_sliding_window_mask(
-                    q_len=seq_len_kv,
-                    kv_len=seq_len_kv,
+                    q_len=q_len,
+                    kv_len=kv_len,
                     sliding_window_size=sliding_window_size,
                     device=per_req_query.device,
+                    query_offset=kv_len - q_len,
                 )
-                is_causal = False
+            elif causal and q_len != kv_len:
+                # The new queries occupy the last q_len positions of the cached KV.
+                attn_mask = causal_lower_right(q_len, kv_len)
 
-            per_req_out_redudant = (
+            per_req_out = (
                 scaled_dot_product_attention(
-                    per_req_query_redudant.unsqueeze(0),
+                    per_req_query.unsqueeze(0),
                     per_req_key.unsqueeze(0),
                     per_req_value.unsqueeze(0),
                     attn_mask=attn_mask,
                     enable_gqa=enable_gqa,
                     scale=scaling,
-                    is_causal=is_causal,
+                    is_causal=causal and attn_mask is None,
                 )
                 .squeeze(0)
                 .movedim(query.dim() - 2, 0)
             )
-            output[start_q:end_q, :, :] = per_req_out_redudant[prefill_seq_len_q:, :, :]
-            start_q, start_kv = end_q, end_kv
+            output[start_q:end_q, :, :] = per_req_out
+            start_q = end_q
         return output
 
     def _run_sdpa_forward_decode(
@@ -323,7 +317,6 @@ class TorchNativeAttnBackend(AttentionBackend):
             self.req_to_token_pool.req_to_token,
             forward_batch.req_pool_indices,
             forward_batch.seq_lens,
-            forward_batch.extend_prefix_lens,
             forward_batch.extend_seq_lens,
             forward_batch.encoder_lens,
             scaling=layer.scaling,

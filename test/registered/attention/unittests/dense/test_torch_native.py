@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -63,6 +64,28 @@ class TestTorchNativeDenseAttentionBackendCorrectness(CustomTestCase):
         for case in self.CASES:
             with self.subTest(case=case.name, backend=case.backend):
                 run_dense_attention_case(self, case)
+
+    def test_chunked_extend_sdpa_shapes(self):
+        case = DenseAttentionCase(
+            name="chunked_extend_gqa",
+            backend="torch_native",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=4,
+            num_kv_heads=2,
+            page_size=1,
+            prefix_lens=(0, 8, 16),
+            extend_lens=(8, 8, 3),
+        )
+        with patch(
+            "sglang.srt.layers.attention.torch_native_backend.scaled_dot_product_attention",
+            wraps=torch.nn.functional.scaled_dot_product_attention,
+        ) as sdpa:
+            run_dense_attention_case(self, case)
+        lengths = [
+            (q.size(-2), k.size(-2), v.size(-2))
+            for (q, k, v), _ in sdpa.call_args_list
+        ]
+        self.assertEqual(lengths, [(8, 8, 8), (8, 16, 16), (3, 19, 19)])
 
     def test_runner_mode_eager_cases(self):
         for case in self.RUNNER_EAGER_CASES:
