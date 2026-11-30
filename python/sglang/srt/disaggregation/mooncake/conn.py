@@ -51,6 +51,7 @@ from sglang.srt.disaggregation.common.utils import (
     run_on_device,
     unpack_int_lists,
 )
+from sglang.srt.disaggregation.layerwise import LayerwiseChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
@@ -78,6 +79,7 @@ from sglang.srt.disaggregation.utils import (
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
     is_elided_entry,
+    record_network_transfer,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
@@ -103,6 +105,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.device import async_d2h
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -411,6 +414,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.max_transfer_batch_indices = (
             envs.SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES.get()
         )
+        self.layerwise_slots = None
         self.enable_trace = get_observability().enable_trace
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
@@ -463,9 +467,32 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if transfer_thread_pool_size is None:
                 transfer_thread_pool_size = min(max(4, int(0.5 * cpu_count) // 8), 12)
             transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
+            if (
+                envs.SGLANG_DISAGG_LAYERWISE.get()
+                and os.environ.get("MC_FORCE_TCP") == "1"
+                and get_device().device == "cuda"
+                and get_schedule().disable_overlap_schedule
+                and not get_schedule().enable_mixed_chunk
+                and not server_args.speculative_algorithm
+                and not get_memory().enable_unified_memory
+                and self.attn_tp_size == self.attn_cp_size == self.kv_shard_size == 1
+                and not self.enable_all_cp_ranks_for_transfer
+                and not self.enable_staging
+                and not self.is_mla_backend
+                and not self.is_hybrid_mla_backend
+                and not enable_custom_mem_pool
+                and self.kv_args.page_size == 1
+                and self.max_transfer_batch_indices <= 0
+            ):
+                # Admission is non-blocking. Each accepted chunk queues one
+                # worker job and at most one event per local model layer.
+                self.layerwise_slots = threading.BoundedSemaphore(
+                    2 * transfer_queue_size
+                )
             self.transfer_queues: List[FastQueue] = [
                 FastQueue() for _ in range(transfer_queue_size)
             ]
+            self._transfer_workers = []
             assert transfer_thread_pool_size >= transfer_queue_size, (
                 f"The environment variable SGLANG_DISAGGREGATION_THREAD_POOL_SIZE={transfer_thread_pool_size} must be "
                 f"greater than or equal to SGLANG_DISAGGREGATION_QUEUE_SIZE={transfer_queue_size}."
@@ -510,6 +537,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     daemon=True,
                 )
                 t.start()
+                self._transfer_workers.append(t)
                 self._worker_threads.append(t)
             if self.enable_failed_session_probe:
                 self._failed_session_probe_shutdown = threading.Event()
@@ -1354,6 +1382,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         *,
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
+        layerwise: Optional[LayerwiseChunk] = None,
     ) -> int:
         """
         Generic KV cache transfer supporting both MHA and MLA architectures.
@@ -1450,6 +1479,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 mooncake_session_id,
                 [make_layer_copy(*params) for params in layers_params],
             )
+
+        if layerwise is not None:
+            n = layerwise.end_layer - layerwise.start_layer
+            by_src = {entry[0]: entry for entry in layers_params}
+            if set(by_src) != set(range(2 * n)):
+                logger.error("Unexpected Qwen K/V registration for layerwise send")
+                return -1
+            for local in range(n):
+                layer = layerwise.start_layer + local
+                if not layerwise.wait_layer(layer):
+                    return -1
+                rc = process_layers([by_src[local], by_src[n + local]])
+                if rc != 0:
+                    return rc
+            return 0
 
         if (
             self.enable_custom_mem_pool
@@ -1681,6 +1725,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_item_len: Optional[int] = None,
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
+        layerwise: Optional[LayerwiseChunk] = None,
     ):
         self._validate_envelope_kv_layout(
             dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
@@ -1726,6 +1771,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_device_entries=dst_device_entries,
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[mooncake_session_id].keys.kv,
+            layerwise=layerwise,
         )
 
     def _dsa_index_k_dcp_copies(
@@ -3561,6 +3607,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
                                 dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
+                                layerwise=kv_chunk.layerwise,
                             )
                         elif self.kv_args.main_kv_page_row:
                             ret = self.send_kvcache_page_row_slice(
@@ -3797,6 +3844,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
                 )
 
+            finally:
+                if kv_chunk is not None and kv_chunk.layerwise is not None:
+                    kv_chunk.layerwise.worker_finished()
+
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
             return False
@@ -4008,6 +4059,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
+        layerwise: Optional[LayerwiseChunk] = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
@@ -4019,13 +4071,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             logger.debug(
                 "Request with bootstrap_room=%s already failed", bootstrap_room
             )
-            return
+            return False
 
         if bootstrap_room not in self.transfer_infos:
             # This means that the current rank is a dummy rank for this request,
             # and it has already been marked as success, so there is no need to
             # add further chunks into the transfer queue.
-            return
+            return False
 
         # NOTE(shangming): sharding according to the dst_infos to make sure
         # requests with the same dst_sessions will be added into the same
@@ -4034,6 +4086,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
         shard_idx = session_port_sum % len(self.transfer_queues)
 
+        if layerwise is not None:
+            layerwise.worker = self._transfer_workers[shard_idx]
+            if not layerwise.worker.is_alive():
+                self.conclude_failure(
+                    bootstrap_room=bootstrap_room,
+                    failure_reason="Mooncake layerwise worker stopped",
+                )
+                return False
         if trace_ctx is None:
             trace_ctx = TraceNullContext()
 
@@ -4050,9 +4110,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 wait_event=wait_event,
                 indices_event=indices_event,
                 send_record=self.send_record(bootstrap_room),
+                layerwise=layerwise,
             )
         )
         self.note_send_enqueued(bootstrap_room)
+        return True
 
     def get_session_id(self):
         return self.transport.session_id
@@ -4241,6 +4303,96 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
 
+    _layerwise_pending = None
+
+    def begin_layerwise(self, req, prefix, length, src_pages, first, end):
+        mgr = self.kv_mgr
+        room = self.bootstrap_room
+        slots = mgr.layerwise_slots
+        if slots is None or length <= 0 or req.start_send_idx != prefix:
+            return None
+        start = prefix - req.disagg_decode_prefix_len
+        stop = start + length
+        if (
+            start != self.curr_idx
+            or stop > self.num_kv_indices
+            or (self._layerwise_pending and start in self._layerwise_pending)
+            or mgr.kv_args.prefill_start_layer != first
+            or len(mgr.kv_args.kv_data_ptrs) != 2 * (end - first)
+        ):
+            return None
+        peers = list(mgr.transfer_infos.get(room, {}).values())
+        if len(peers) != 1 or peers[0].is_dummy:
+            return None
+        peer = peers[0]
+        reg = mgr.decode_kv_args_table.get(peer.mooncake_session_id)
+        if (
+            reg is None
+            or reg.dst_attn_tp_size != 1
+            or reg.requires_dcp_relayout
+            or reg.num_draft_entries
+            or peer.dst_device_kv_indices is not None
+            or len(peer.dst_kv_indices) < stop
+            or not slots.acquire(blocking=False)
+        ):
+            return None
+        chunk = LayerwiseChunk(first, end, slice(start, stop), slots)
+        try:
+            # One immutable host index array for all layers. The worker's first
+            # CUDA fence covers both this copy and the attention's KV stores.
+            # The page-move ledger waits on this next FIFO send, the same
+            # (sender, queued-before) contract as the scheduler's bulk path.
+            record_network_transfer(
+                mgr.layerwise_storage,
+                req,
+                peer=(self, mgr.send_counts(room)[0]),
+                writes=False,
+                page_indices=src_pages,
+                page_size=1,
+            )
+            indices = async_d2h(src_pages.to(torch.int32))
+            copied = torch.cuda.Event()
+            copied.record()
+            queued = mgr.add_transfer_request(
+                room,
+                indices,
+                chunk.page_slice,
+                False,
+                indices_event=copied,
+                layerwise=chunk,
+            )
+        except BaseException:
+            slots.release()
+            raise
+        if not queued:
+            slots.release()
+            return None
+        if self._layerwise_pending is None:
+            self._layerwise_pending = {}
+        self._layerwise_pending[start] = chunk
+        return chunk
+
+    def _wait_layerwise_chunk(self, chunk):
+        # An unexpected worker exit cannot leave later jobs waiting forever.
+        while not chunk.done.wait(timeout=1):
+            if not chunk.worker.is_alive():
+                self.kv_mgr._poison_unsettled_send(self.bootstrap_room)
+                self.kv_mgr.conclude_failure(
+                    bootstrap_room=self.bootstrap_room,
+                    failure_reason="Mooncake layerwise worker stopped",
+                )
+                return
+
+    def wait_layerwise_reads(self):
+        if self._layerwise_pending:
+            for chunk in self._layerwise_pending.values():
+                self._wait_layerwise_chunk(chunk)
+
+    def _retire_sends(self) -> None:
+        self.wait_layerwise_reads()
+        self._layerwise_pending = None
+        super()._retire_sends()
+
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(
         self,
@@ -4249,11 +4401,23 @@ class MooncakeKVSender(CommonKVSender):
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
     ):
+        covered = False
+        if self._layerwise_pending:
+            stop = self.curr_idx + len(kv_indices)
+            chunk = self._layerwise_pending.get(self.curr_idx)
+            covered = bool(chunk and chunk.complete and chunk.page_slice.stop == stop)
+            # A split/merged normal send safely rewrites the logical range.
+            # All writes to this peer use the same worker FIFO.
+            for start, pending in list(self._layerwise_pending.items()):
+                if pending.page_slice.stop <= stop:
+                    self._wait_layerwise_chunk(pending)
+                    del self._layerwise_pending[start]
         super().send(
             kv_indices=kv_indices,
             state_indices=state_indices,
             num_kv_tokens=num_kv_tokens,
             indices_event=indices_event,
+            kv_already_sent=covered,
         )
 
 

@@ -346,9 +346,12 @@ class PrefillBootstrapQueue:
                     "supported by Mooncake."
                 )
         self.kv_manager = self._init_kv_manager()
-        kv_storage_of(
+        storage = kv_storage_of(
             self.scheduler.req_to_token_pool, self.scheduler.token_to_kv_pool_allocator
-        ).set_network_waiter(_send_waiter(self.scheduler))
+        )
+        storage.set_network_waiter(_send_waiter(self.scheduler))
+        if getattr(self.kv_manager, "layerwise_slots", None) is not None:
+            self.kv_manager.layerwise_storage = storage
         self.kv_checksum_signature = 0
         if get_disagg().disaggregation_enable_kv_checksum:
             kv_args = self.kv_manager.kv_args
@@ -737,6 +740,10 @@ class SchedulerDisaggregationPrefillMixin:
 
     def checkpoint_disagg_prefill(self: Scheduler, req: Req) -> None:
         cache = self.tree_cache
+        # A checkpoint can deduplicate the fresh rows used by an early write.
+        # The request owns those rows until this point.
+        if drain := getattr(req.disagg_kv_sender, "wait_layerwise_reads", None):
+            drain()
         if req.pending_bootstrap and _uses_write_through_cache(cache):
             cache.advance_unpublished_req(req)
             req.prefix_len = req.extend_end

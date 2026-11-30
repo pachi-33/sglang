@@ -610,6 +610,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
     rids: Optional[List[str]] = None
+    layerwise_requests: Optional[list] = None
+    layerwise_chunks: tuple = ()
     # A one-request batch's committed KV length, which can lag one verify: a host-side
     # lower bound attention graph variants select on; None for several requests
     attention_kv_len_lower_bound: Optional[int] = None
@@ -1137,6 +1139,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # the global view for the consumers that read it.
         if _is_npu and get_parallel().dcp_enabled and not model_runner.is_draft_worker:
             ret.origin_out_cache_loc = ret.out_cache_loc
+        if (
+            envs.SGLANG_DISAGG_LAYERWISE.get()
+            and batch.forward_mode == ForwardMode.EXTEND
+            and batch.out_cache_loc is not None
+            and batch.out_cache_loc.is_cuda
+            and model_runner.prefill_attention_backend_str == "torch_native"
+            and not model_runner.is_draft_worker
+        ):
+            ret.layerwise_requests = list(zip(batch.reqs, batch.prefix_lens, batch.extend_lens))
         ret._maybe_init_non_generation_fields(batch)
 
         device = model_runner.device

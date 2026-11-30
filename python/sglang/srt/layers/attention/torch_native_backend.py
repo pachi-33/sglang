@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 from torch.nn.attention.bias import causal_lower_right
@@ -64,9 +64,9 @@ class TorchNativeAttnBackend(AttentionBackend):
         k_cache: torch.Tensor,
         v_cache: torch.Tensor,
         req_to_token: torch.Tensor,
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-        extend_seq_lens: torch.Tensor,
+        req_pool_indices: Sequence[int] | torch.Tensor,
+        seq_lens: Sequence[int] | torch.Tensor,
+        extend_seq_lens: Sequence[int] | torch.Tensor,
         encoder_lens: Optional[torch.Tensor] = None,
         scaling=None,
         enable_gqa=False,
@@ -95,13 +95,13 @@ class TorchNativeAttnBackend(AttentionBackend):
             output: [num_tokens, num_heads, head_size]
         """
 
-        assert seq_lens.shape[0] == extend_seq_lens.shape[0]
+        assert len(seq_lens) == len(extend_seq_lens)
 
         # [num_tokens, num_heads, head_size] -> [num_heads, num_tokens, head_size]
         query = query.movedim(0, query.dim() - 2)
 
         start_q = 0
-        for seq_idx in range(seq_lens.shape[0]):
+        for seq_idx in range(len(seq_lens)):
             # TODO: this loop process a sequence per iter, this is inefficient.
             # Need optimize the performance later.
 
@@ -299,6 +299,12 @@ class TorchNativeAttnBackend(AttentionBackend):
                 k,
                 v,
             )
+            if forward_batch.layerwise_chunks:
+                # The sender can read this layer while SDPA uses the same KV.
+                ready = torch.cuda.Event(blocking=True)
+                ready.record()
+                for chunk in forward_batch.layerwise_chunks:
+                    chunk.publish(layer.layer_id, ready)
 
         use_gqa = layer.tp_q_head_num != layer.tp_k_head_num
 
@@ -309,15 +315,31 @@ class TorchNativeAttnBackend(AttentionBackend):
         if layer.is_cross_attention or layer.attn_type == AttentionType.ENCODER_ONLY:
             causal = False
 
+        # Python indexing with a CUDA scalar synchronizes the forward stream.
+        # Normal extend batches already own these three inputs on the host.
+        rows, lengths, extend = (
+            forward_batch.req_pool_indices,
+            forward_batch.seq_lens,
+            forward_batch.extend_seq_lens,
+        )
+        if (
+            forward_batch.req_pool_indices_cpu is not None
+            and forward_batch.seq_lens_cpu is not None
+            and forward_batch.extend_seq_lens_cpu is not None
+            and forward_batch.encoder_lens is None
+        ):
+            rows = forward_batch.req_pool_indices_cpu.tolist()
+            lengths = forward_batch.seq_lens_cpu.tolist()
+            extend = forward_batch.extend_seq_lens_cpu
         self._run_sdpa_forward_extend(
             q_,
             o_,
             self.kv_layers.read(layer.layer_id).key(),
             self.kv_layers.read(layer.layer_id).value(),
             self.req_to_token_pool.req_to_token,
-            forward_batch.req_pool_indices,
-            forward_batch.seq_lens,
-            forward_batch.extend_seq_lens,
+            rows,
+            lengths,
+            extend,
             forward_batch.encoder_lens,
             scaling=layer.scaling,
             enable_gqa=use_gqa,

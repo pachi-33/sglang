@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 import torch
 from torch import nn
 
+from sglang.srt.disaggregation.layerwise import prepare_chunks
 from sglang.srt.distributed import (
     get_pp_indices,
 )
@@ -452,15 +453,24 @@ class Qwen2Model(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
-        for i in range(self.start_layer, self.end_layer):
-            hidden_states = self.layers[i](
-                positions,
-                hidden_states,
-                forward_batch,
-                capture_output=aux_hidden_states.capture
-                if i in self.layers_to_capture
-                else None,
-            )
+        chunks = prepare_chunks(forward_batch, self.start_layer, self.end_layer)
+        forward_batch.layerwise_chunks = chunks
+        success = False
+        try:
+            for i in range(self.start_layer, self.end_layer):
+                hidden_states = self.layers[i](
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    capture_output=aux_hidden_states.capture
+                    if i in self.layers_to_capture
+                    else None,
+                )
+            success = True
+        finally:
+            for chunk in chunks:
+                chunk.close(success)
+            forward_batch.layerwise_chunks = ()
 
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
