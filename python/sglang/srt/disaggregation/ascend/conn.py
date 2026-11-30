@@ -25,7 +25,10 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     resolve_dcp_dst_entry_indices,
 )
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import dsv4_c128_page_ids
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import async_d2h
 from sglang.srt.utils.network import get_local_ip_auto
 
 logger = logging.getLogger(__name__)
@@ -93,8 +96,64 @@ def _build_page_interleaved_dcp_plan(
 
 
 class _AscendLayerwisePeer(PeerBuffers, frozen=True):
-    # PP-local layers in execution order, each with its (src, dst, page bytes) entries.
-    layer_entries: list[list[tuple[MooncakeBufferKey, MooncakeBufferKey, int]]]
+    # Per PP-local layer: (state component or None for main KV, src, dst, page bytes).
+    layer_entries: list[
+        list[tuple[Optional[int], MooncakeBufferKey, MooncakeBufferKey, int]]
+    ]
+
+
+def _add_layerwise_entries(
+    entries, first, component, src, dst, *, src_draft=0, dst_draft=0
+):
+    """Pair one registered group by global layer and occurrence within that layer."""
+    src_keys, src_ids, src_sizes = src
+    dst_keys, dst_ids, dst_sizes = dst
+    n_src = len(src_keys) - src_draft
+    n_dst = len(dst_keys) - dst_draft
+    end = first + len(entries)
+    if (
+        not len(src_keys) == len(src_ids) == len(src_sizes)
+        or not len(dst_keys) == len(dst_ids) == len(dst_sizes)
+        or not 0 <= n_src <= len(src_keys)
+        or not 0 <= n_dst <= len(dst_keys)
+        or any(not first <= lid < end for lid in src_ids[:n_src])
+        or sum(first <= lid < end for lid in dst_ids[:n_dst]) != n_src
+    ):
+        return False
+    try:
+        pairs = build_transfer_entry_pairs(
+            src_ids, dst_ids, len(src_keys), len(dst_keys)
+        )
+    except RuntimeError:
+        return False
+    for i, j in pairs:
+        size = src_sizes[i]
+        if size <= 0 or size != dst_sizes[j] or (i < n_src) != (j < n_dst):
+            return False
+        if i < n_src:
+            entries[src_ids[i] - first].append(
+                (component, src_keys[i], dst_keys[j], size)
+            )
+    return True
+
+
+class _DSV4LayerwiseChunk(LayerwiseChunk):
+    def __init__(self, first, end, page_slice, slots, state_pages):
+        super().__init__(first, end, page_slice, slots)
+        self.state_pages = state_pages
+        self.sent_state = {}
+
+    def remaining_state_indices(self, dest, indices):
+        remaining = list(indices)
+        for i, (src, dst) in self.sent_state.get(dest.mooncake_session_id, {}).items():
+            if (
+                i < len(remaining)
+                and i < len(dest.dst_state_indices)
+                and np.array_equal(src, remaining[i])
+                and np.array_equal(dst, dest.dst_state_indices[i])
+            ):
+                remaining[i] = None
+        return remaining
 
 
 class AscendKVManager(MooncakeKVManager):
@@ -113,9 +172,11 @@ class AscendKVManager(MooncakeKVManager):
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
 
     def _supports_layerwise(self, server_args) -> bool:
+        ratios = getattr(self.kv_args, "mla_compression_ratios", None)
         if not (
             (self.is_mla_backend or self.is_hybrid_mla_backend)
-            and self.kv_args.kv_layer_ids
+            and (self.kv_args.kv_layer_ids or ratios)
+            and (not ratios or set(ratios) <= {0, 4, 128})
             and self.dcp_size == 1
             and not get_parallel().enable_dsa_cache_layer_split
         ):
@@ -134,52 +195,87 @@ class AscendKVManager(MooncakeKVManager):
             return peer
         args = self.kv_args
         num_draft = args.num_draft_entries
-        if (
-            not reg.dst_kv_layer_ids
-            or len(reg.dst_kv_item_lens) != len(peer.keys.kv)
-            or reg.num_draft_entries is None
-            or (num_draft and num_draft != reg.num_draft_entries)
+        ratios = getattr(args, "mla_compression_ratios", None)
+        if reg.num_draft_entries is None or (
+            num_draft and num_draft != reg.num_draft_entries
         ):
             return peer
         first, end = args.prefill_start_layer, args.prefill_end_layer
-        n_target = len(args.kv_data_ptrs) - num_draft
-        n_dst_target = len(peer.keys.kv) - reg.num_draft_entries
-        if (
-            end is None
-            or set(args.kv_layer_ids[:n_target]) != set(range(first, end))
-            or sum(first <= lid < end for lid in reg.dst_kv_layer_ids[:n_dst_target])
-            != n_target
-        ):
+        if end is None or (ratios and len(ratios) < end):
             return peer
-        try:
-            pairs = build_transfer_entry_pairs(
-                args.kv_layer_ids,
-                reg.dst_kv_layer_ids,
-                len(self._local_keys.kv),
-                len(peer.keys.kv),
-            )
-        except RuntimeError:
+        main_layers = {i for i in range(first, end) if not ratios or ratios[i] == 4}
+        n_target = len(args.kv_data_ptrs) - num_draft
+        if set(args.kv_layer_ids[:n_target]) != main_layers:
             return peer
         entries = [[] for _ in range(first, end)]
-        for i, j in pairs:
-            size = args.kv_item_lens[i]
-            if (
-                size <= 0
-                or size != reg.dst_kv_item_lens[j]
-                or (i < n_target) != (j < n_dst_target)
+        if not _add_layerwise_entries(
+            entries,
+            first,
+            None,
+            (self._local_keys.kv, args.kv_layer_ids, args.kv_item_lens),
+            (peer.keys.kv, reg.dst_kv_layer_ids, reg.dst_kv_item_lens),
+            src_draft=num_draft,
+            dst_draft=reg.num_draft_entries,
+        ):
+            return peer
+        if ratios:
+            # The NextN SWA component has no target-layer IDs and stays on
+            # the final send, even though its state type matches target SWA.
+            for component, (st, ids) in enumerate(
+                zip(args.state_types, args.state_layer_ids)
             ):
-                return peer
-            if i < n_target:
-                entries[args.kv_layer_ids[i] - first].append(
-                    (self._local_keys.kv[i], peer.keys.kv[j], size)
-                )
+                if st not in (StateType.SWA, StateType.DSV4_C128) or not ids:
+                    continue
+                if (
+                    component >= len(peer.keys.state)
+                    or component >= len(reg.dst_state_layer_ids)
+                    or component >= len(reg.dst_state_item_lens)
+                    or not _add_layerwise_entries(
+                        entries,
+                        first,
+                        component,
+                        (
+                            self._local_keys.state[component],
+                            ids,
+                            args.state_item_lens[component],
+                        ),
+                        (
+                            peer.keys.state[component],
+                            reg.dst_state_layer_ids[component],
+                            reg.dst_state_item_lens[component],
+                        ),
+                    )
+                ):
+                    return peer
         return _AscendLayerwisePeer(peer.remote, peer.keys, entries)
 
-    def _send_layerwise_kvcache(self, session_id, src_indices, dst_indices, chunk):
+    def _send_layerwise_kvcache(
+        self, session_id, src_indices, dst_indices, chunk, dst_state_indices=None
+    ):
         peer = self._peers[session_id]
         if not isinstance(peer, _AscendLayerwisePeer):
             return -1
-        units = group_units(*group_concurrent_contiguous(src_indices, dst_indices))
+        units = {
+            None: group_units(*group_concurrent_contiguous(src_indices, dst_indices))
+        }
+        sent_state = {}
+        if chunk.state_pages and dst_state_indices:
+            for i, host_pages in chunk.state_pages.items():
+                if i >= len(dst_state_indices) or dst_state_indices[i] is None:
+                    continue
+                src = host_pages.numpy()
+                if self.kv_args.state_types[i] == StateType.DSV4_C128:
+                    src = src[src > 0]
+                dst = np.asarray(dst_state_indices[i], dtype=np.int32)
+                # Leave different tail lengths to the ordinary state alignment.
+                if (
+                    src.size
+                    and src.size == dst.size
+                    and src.min() >= 0
+                    and dst.min() >= 0
+                ):
+                    units[i] = group_units(*group_concurrent_contiguous(src, dst))
+                    sent_state[i] = (src, dst.copy())
         stream = getattr(self._worker_streams, "stream", None)
         if stream is None:
             stream = self._worker_streams.stream = torch.npu.Stream(
@@ -187,12 +283,15 @@ class AscendKVManager(MooncakeKVManager):
             )
         try:
             for layer, entries in enumerate(peer.layer_entries, chunk.start_layer):
+                copies = [
+                    Copy(src=src, dst=dst, ranges=units[component] * size)
+                    for component, src, dst, size in entries
+                    if component in units
+                ]
+                if not copies:
+                    continue
                 if not chunk.wait_layer(layer, stream):
                     return -1
-                copies = [
-                    Copy(src=src, dst=dst, ranges=units * size)
-                    for src, dst, size in entries
-                ]
                 status = self.engine.engine.batch_transfer_async_write_submit(
                     session_id,
                     *self.transport.batch_addresses(peer.remote, copies),
@@ -204,6 +303,8 @@ class AscendKVManager(MooncakeKVManager):
             # Queued writes still own the source and destination pages,
             # including after a partial submission or a forward error.
             stream.synchronize()
+        if sent_state:
+            chunk.sent_state[session_id] = sent_state
         return 0
 
     def _uses_page_interleaved_dcp(self) -> bool:
@@ -361,6 +462,7 @@ class AscendKVManager(MooncakeKVManager):
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
         layerwise: Optional[LayerwiseChunk] = None,
+        layerwise_dst_state: Optional[List] = None,
     ):
         if dst_device_kv_indices is not None:
             raise NotImplementedError(
@@ -373,7 +475,11 @@ class AscendKVManager(MooncakeKVManager):
         if layerwise is not None:
             try:
                 return self._send_layerwise_kvcache(
-                    mooncake_session_id, prefill_kv_indices, dst_kv_indices, layerwise
+                    mooncake_session_id,
+                    prefill_kv_indices,
+                    dst_kv_indices,
+                    layerwise,
+                    layerwise_dst_state,
                 )
             except Exception:
                 logger.exception(
@@ -632,6 +738,41 @@ class AscendKVManager(MooncakeKVManager):
 
 
 class AscendKVSender(MooncakeKVSender):
+    def _make_layerwise_chunk(self, req, first, end, page_slice, slots, final):
+        mgr = self.kv_mgr
+        args = mgr.kv_args
+        if final and getattr(args, "mla_compression_ratios", None):
+            # Only the final forward fixes the SWA tail and the last partially
+            # filled C128 page. Earlier chunks can still send complete C4 pages.
+            state_pages = {}
+            seq_len = len(req.origin_input_ids)
+            for i, (st, ids) in enumerate(zip(args.state_types, args.state_layer_ids)):
+                if not ids:
+                    continue
+                if st == StateType.SWA:
+                    sub_pool = args.state_sub_pools[i] or BaseSWAKVPool.WINDOW_SUB_POOL
+                    pages = mgr.layerwise_storage.resume_units(
+                        sub_pool,
+                        req,
+                        token_start=req.disagg_decode_prefix_len,
+                        token_boundary=seq_len,
+                    ).unit_ids
+                elif st == StateType.DSV4_C128:
+                    pages = dsv4_c128_page_ids(
+                        mgr.layerwise_storage.requests,
+                        req.kv.req_pool_idx,
+                        seq_len,
+                        req.disagg_decode_prefix_len,
+                    )
+                else:
+                    continue
+                state_pages[i] = async_d2h(pages.to(torch.int32))
+            if state_pages:
+                return _DSV4LayerwiseChunk(first, end, page_slice, slots, state_pages)
+        if not args.kv_data_ptrs:
+            return None
+        return super()._make_layerwise_chunk(req, first, end, page_slice, slots, final)
+
     def _supports_layerwise_peer(self, reg, first, end):
         peer = self.kv_mgr._peers.get(reg.mooncake_session_id)
         return (

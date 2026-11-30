@@ -14,6 +14,7 @@ from sgl_kernel_npu.operators import attention as npu_attention_ops
 from sgl_kernel_npu.operators import indexer as npu_indexer_ops
 from sgl_kernel_npu.operators import mem_cache as npu_cache_ops
 
+from sglang.srt.disaggregation.layerwise import publish_npu_layer_ready
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
@@ -4700,6 +4701,10 @@ class DeepseekV4AscendAttnBackend(
             return self._forward_low_ratio_attention(
                 q, layer, forward_batch, attn_sink, compress_ratio
             )
+        if forward_batch.layerwise_chunks:
+            # MQALayer has joined its side streams. The SWA store above is
+            # the last possible write before attention reads this layer's KV.
+            publish_npu_layer_ready(forward_batch.layerwise_chunks, layer.layer_id)
         if compress_ratio == 0:
             return self._forward_swa(q, layer, forward_batch, attn_sink)
         return self._forward_compressed(

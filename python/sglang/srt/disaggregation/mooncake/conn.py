@@ -1749,6 +1749,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
         layerwise: Optional[LayerwiseChunk] = None,
+        layerwise_dst_state: Optional[List] = None,
     ):
         self._validate_envelope_kv_layout(
             dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
@@ -3573,18 +3574,34 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
+                        layerwise_dst_state = None
+                        if (
+                            kv_chunk.layerwise is not None
+                            and kv_chunk.layerwise.state_pages
+                            and not skip_state
+                            and (
+                                not self.kv_shard_state_peer_only
+                                or self._is_request_peer(
+                                    target_rank_registration_info.dst_tp_rank
+                                )
+                            )
+                        ):
+                            layerwise_dst_state = req.dst_state_indices
+                        covered = kv_chunk.covered_by
+                        if covered is not None and not covered.covers(
+                            req, target_rank_registration_info
+                        ):
+                            covered = None
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
-                            or not self.kv_args.kv_data_ptrs
+                            or (
+                                not self.kv_args.kv_data_ptrs
+                                and not layerwise_dst_state
+                            )
                             or skip_kv
                         ):
                             ret = 0
-                        elif (
-                            kv_chunk.covered_by is not None
-                            and kv_chunk.covered_by.covers(
-                                req, target_rank_registration_info
-                            )
-                        ):
+                        elif covered is not None:
                             ret = self._send_remaining_draft_kv(
                                 target_rank_registration_info,
                                 kv_chunk.prefill_kv_indices,
@@ -3643,6 +3660,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
                                 layerwise=kv_chunk.layerwise,
+                                layerwise_dst_state=layerwise_dst_state,
                             )
                             if kv_chunk.layerwise is not None and ret == 0:
                                 kv_chunk.layerwise.mark_sent(
@@ -3739,9 +3757,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 and not skip_state
                                 and is_request_peer
                             ):
+                                state_indices = kv_chunk.state_indices
+                                if covered is not None and covered.state_pages:
+                                    state_indices = covered.remaining_state_indices(
+                                        req, state_indices
+                                    )
                                 state_rc = self.maybe_send_extra(
                                     req,
-                                    kv_chunk.state_indices,
+                                    state_indices,
                                     executor,
                                     target_rank_registration_info,
                                 )
@@ -4346,6 +4369,9 @@ class MooncakeKVSender(CommonKVSender):
 
     _layerwise_pending = None
 
+    def _make_layerwise_chunk(self, req, first, end, page_slice, slots, final):
+        return LayerwiseChunk(first, end, page_slice, slots)
+
     def _supports_layerwise_peer(self, reg, first, end):
         return (
             reg.dst_attn_tp_size == 1
@@ -4372,7 +4398,8 @@ class MooncakeKVSender(CommonKVSender):
         if prefix + length > len(req.origin_input_ids):
             return None
         pages = length // page_size
-        if prefix + length == len(req.origin_input_ids) and length % page_size:
+        final = prefix + length == len(req.origin_input_ids)
+        if final and length % page_size:
             pages += 1
         stop = start + pages
         if (
@@ -4398,8 +4425,13 @@ class MooncakeKVSender(CommonKVSender):
                 return None
         if not slots.acquire(blocking=False):
             return None
-        chunk = LayerwiseChunk(first, end, slice(start, stop), slots)
         try:
+            chunk = self._make_layerwise_chunk(
+                req, first, end, slice(start, stop), slots, final
+            )
+            if chunk is None:
+                slots.release()
+                return None
             src_pages = src_tokens
             if page_size > 1:
                 src_pages = src_tokens[: pages * page_size : page_size] // page_size

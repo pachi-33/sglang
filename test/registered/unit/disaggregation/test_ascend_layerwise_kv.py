@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.ascend.conn import AscendKVManager, AscendKVSender
-from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.layerwise import layerwise_forward
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -20,7 +20,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-class TestAscendLayerwiseKV(CustomTestCase):
+class AscendLayerwiseTestCase(CustomTestCase):
     def setUp(self):
         super().setUp()
         self.session = "decode:9000"
@@ -135,6 +135,8 @@ class TestAscendLayerwiseKV(CustomTestCase):
             memory.return_value.enable_unified_memory = False
             self.mgr.transfer_worker(queue, None)
 
+
+class TestAscendLayerwiseKV(AscendLayerwiseTestCase):
     def test_target_then_draft_then_completion(self):
         # A skipped request still consumes its own positions in out_cache_loc.
         self.batch.layerwise_requests.insert(
@@ -338,6 +340,205 @@ class TestAscendLayerwiseKV(CustomTestCase):
             [dst for _, dst, _ in rows[::2]],
             [300016, 400016, 700008, 800008, 1000004, 1200002, 1300016, 1400008],
         )
+
+
+class TestDeepSeekV4FlashLayerwiseKV(AscendLayerwiseTestCase):
+    def configure_flash(self, with_c4=True):
+        mgr, args, reg = self.mgr, self.mgr.kv_args, self.reg
+        # PP-local [2, 5), decode has all six layers. C4 has three buffers
+        # under its full page ID, plus two compressor rings indexed by SWA.
+        args.mla_compression_ratios = [4, 128, 0, 4 if with_c4 else 0, 128, 4]
+        args.prefill_end_layer = 5
+        args.page_size = 128
+        args.num_draft_entries = reg.num_draft_entries = 0
+        args.kv_layer_ids = [3] * 3 if with_c4 else []
+        args.kv_data_ptrs = [10000, 20000, 30000] if with_c4 else []
+        args.kv_item_lens = [16, 8, 4] if with_c4 else []
+        c4_ids = [i for i, r in enumerate(args.mla_compression_ratios) if r == 4]
+        reg.dst_kv_layer_ids = c4_ids * 3
+        reg.dst_kv_ptrs = [100000 * (j + 1) for j in range(len(c4_ids) * 3)]
+        reg.dst_kv_item_lens = [n for n in [16, 8, 4] for _ in c4_ids]
+        args.state_types = [
+            StateType.SWA,
+            StateType.DSV4_REQUEST_STATE,
+            StateType.DSV4_C128,
+            StateType.SWA,
+        ]
+        args.state_layer_ids = [[2, 3, 4] + ([3, 3] if with_c4 else []), [], [4], []]
+        args.state_item_lens = [
+            [32] * 3 + ([8, 4] if with_c4 else []),
+            [12],
+            [64],
+            [24],
+        ]
+        reg.dst_state_layer_ids = [list(range(6)) + c4_ids * 2, [], [1, 4], []]
+        reg.dst_state_item_lens = [
+            [32] * 6 + [8] * len(c4_ids) + [4] * len(c4_ids),
+            [12],
+            [64, 64],
+            [24],
+        ]
+        args.state_sub_pools = [None] * 4
+        args.state_dim_per_tensor = reg.dst_state_dim_per_tensor = [
+            [] for _ in range(4)
+        ]
+
+        def pointers(lens, base):
+            return [
+                [base * (i + 1) + 10000 * j for j in range(len(sizes))]
+                for i, sizes in enumerate(lens)
+            ]
+
+        args.state_data_ptrs = pointers(args.state_item_lens, 1000000)
+        reg.dst_state_data_ptrs = pointers(reg.dst_state_item_lens, 10000000)
+        mgr.attn_tp_size = reg.dst_attn_tp_size
+        mgr.state_strides_validated = {self.session}
+        self.sender._transfer_num_state_indices = 0
+        attach_mooncake_transport(
+            mgr,
+            mgr.engine,
+            kv=args.kv_data_ptrs,
+            state=args.state_data_ptrs,
+            peer_kv=reg.dst_kv_ptrs,
+            peer_state=reg.dst_state_data_ptrs,
+        )
+        mgr._peers[self.session] = mgr._import_peer(self.session, reg)
+        self.peer = mgr.transfer_infos[1][self.session]
+        self.peer.dst_state_indices = [[91, 92], [27], [31], [91, 92]]
+        self.src_state = [[7, 8], [11], [17], [7, 8]]
+        self.full_pages = np.array([5, 6, 9], dtype=np.int32)
+        self.req.kv = SimpleNamespace(req_pool_idx=0)
+        self.req.disagg_decode_prefix_len = 256
+        self.req.start_send_idx = 384
+        self.req.origin_input_ids = range(642)
+        mgr.layerwise_storage.resume_units.return_value.unit_ids = torch.tensor([7, 8])
+        mgr.layerwise_storage.requests = SimpleNamespace(
+            c128_page_size=2, req_to_c128_sidecar=torch.tensor([[99, 17, 0]])
+        )
+        self.batch.layerwise_requests = [(self.req, 384, 258)]
+        self.batch.out_cache_loc = torch.cat(
+            (torch.arange(640, 896), torch.arange(1152, 1154))
+        )
+
+    def run_early(self):
+        with patch("sglang.srt.disaggregation.mooncake.conn.create_device_event"):
+            with layerwise_forward(self.batch, 2, 5):
+                (chunk,) = self.batch.layerwise_chunks
+                for layer in range(2, 5):
+                    chunk.publish(layer, layer)
+        self.run_worker()
+        return chunk
+
+    def finish(self):
+        self.sender.send(self.full_pages, self.src_state)
+        self.run_worker()
+        self.assertEqual([c[0] for c in self.log.mock_calls[-2:]], ["aux", "finish"])
+        return [row for c in self.log.bulk.call_args_list for row in c.args[1]]
+
+    def test_wire_writes_match_bulk_including_nextn_and_request_state(self):
+        self.configure_flash()
+        baseline = self.finish()
+        self.log.reset_mock()
+        self.sender.curr_idx = 1
+        self.run_early()
+        self.assertEqual(self.log.wait.call_args_list, [call(2), call(3), call(4)])
+        self.log.aux.assert_not_called()
+        early = [list(zip(*c.args[1:4])) for c in self.log.submit.call_args_list]
+        # Layers are SWA only, C4 with its index and rings, and C128 plus SWA.
+        self.assertEqual([len(writes) for writes in early], [1, 9, 2])
+        self.assertIn((3000000 + 17 * 64, 30010000 + 31 * 64, 64), early[2])
+        final = self.finish()
+        self.assertEqual(final, [(2000132, 20000324, 12), (4000168, 40002184, 48)])
+        self.assertCountEqual(
+            baseline, [row for writes in early for row in writes] + final
+        )
+
+    def test_stage_without_c4_can_send_swa_and_c128(self):
+        self.configure_flash(with_c4=False)
+        self.run_early()
+        self.assertEqual(self.log.submit.call_count, 3)
+        self.assertEqual(len(self.finish()), 2)
+
+    def test_model_forward_opens_and_closes_the_pp_stage_chunk(self):
+        from sglang.srt.models import deepseek_v4
+
+        self.configure_flash()
+
+        def forward_impl(input_ids, positions, batch, embeds, pp_proxy):
+            (chunk,) = batch.layerwise_chunks
+            for layer in range(2, 5):
+                chunk.publish(layer, layer)
+            return chunk
+
+        model = SimpleNamespace(start_layer=2, end_layer=5, _forward_impl=forward_impl)
+        with (
+            patch.object(deepseek_v4, "_is_npu", True),
+            patch.object(deepseek_v4, "_is_cuda", False),
+            patch("sglang.srt.disaggregation.mooncake.conn.create_device_event"),
+        ):
+            chunk = deepseek_v4.DeepseekV4Model.forward(model, None, None, self.batch)
+        self.assertTrue(chunk.complete)
+        self.assertEqual(self.batch.layerwise_chunks, ())
+        self.run_worker()
+        self.assertEqual(self.log.submit.call_count, 3)
+
+    def test_nonfinal_chunk_sends_only_finished_c4_pages(self):
+        self.configure_flash()
+        self.req.origin_input_ids = range(900)
+        chunk = self.run_early()
+        self.assertEqual(chunk.page_slice, slice(1, 3))
+        self.mgr.layerwise_storage.resume_units.assert_not_called()
+        self.assertEqual(self.log.wait.call_args_list, [call(3)])
+        writes = self.log.submit.call_args.args
+        self.assertEqual(
+            writes[1:4], ([10080, 20040, 30020], [200016, 500008, 800004], [32, 16, 8])
+        )
+
+    def test_changed_or_unpaired_state_uses_final_payload(self):
+        self.configure_flash()
+        self.peer.dst_state_indices[0] = [91]
+        self.run_early()
+        self.src_state[2] = [23]
+        final = self.finish()
+        self.assertEqual(
+            len(final), 8
+        )  # five SWA entries, C128, request state, draft SWA
+        self.assertIn((3000000 + 23 * 64, 30010000 + 31 * 64, 64), final)
+
+    def test_new_registration_rewrites_main_and_all_state(self):
+        self.configure_flash()
+        self.run_early()
+        reg = SimpleNamespace(**vars(self.reg))
+        reg.dst_state_data_ptrs = [
+            [p + 500 for p in component] for component in reg.dst_state_data_ptrs
+        ]
+        self.mgr.decode_kv_args_table[self.session] = reg
+        self.mgr._peers[self.session] = self.mgr._import_peer(self.session, reg)
+        final = self.finish()
+        self.assertEqual(
+            len(final), 14
+        )  # six C4 ranges, five SWA, C128, request state, draft
+        self.assertIn((3000000 + 17 * 64, 30010500 + 31 * 64, 64), final)
+
+    def test_partial_state_send_drains_before_reporting_failure(self):
+        self.configure_flash(with_c4=False)
+        self.mgr.session_failures = defaultdict(int)
+        self.mgr.conclude_failure = self.log.failure
+        self.log.submit.side_effect = [0, 7]
+        chunk = self.run_early()
+        self.assertFalse(chunk.covers(self.peer, self.reg))
+        self.assertFalse(chunk.sent_state)
+        self.assertTrue(chunk.done.is_set())
+        self.assertEqual([c[0] for c in self.log.mock_calls[-2:]], ["drain", "failure"])
+        self.log.finish.assert_not_called()
+
+    def test_incompatible_state_registration_uses_bulk(self):
+        self.configure_flash()
+        self.reg.dst_state_item_lens[2][1] += 8
+        self.mgr._peers[self.session] = self.mgr._import_peer(self.session, self.reg)
+        with layerwise_forward(self.batch, 2, 5):
+            self.assertFalse(self.batch.layerwise_chunks)
+        self.mgr.layerwise_storage.resume_units.assert_not_called()
 
 
 if __name__ == "__main__":

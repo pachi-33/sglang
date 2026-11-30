@@ -13,6 +13,9 @@ from sglang.srt.utils.device import is_device_stream_capturing
 
 
 class LayerwiseChunk:
+    # Only the final chunk of a model with independently paged state sets this.
+    state_pages = None
+
     def __init__(self, start_layer, end_layer, page_slice, slots):
         self.start_layer = start_layer
         self.end_layer = end_layer
@@ -37,11 +40,11 @@ class LayerwiseChunk:
         # The worker visits each real decode peer in turn. Retain events so
         # replicated MLA peers can all wait on the same producer.
         offset = layer_id - self.start_layer
-        if offset < 0 or offset > len(self._ready):
+        if not self.start_layer <= layer_id < self.end_layer:
             return False
-        if offset == len(self._ready):
+        while offset >= len(self._ready):
             item = self._events.get()
-            if item is None or item[0] != layer_id:
+            if item is None or item[0] != self.start_layer + len(self._ready):
                 self._events.put(None)
                 return False
             self._ready.append(item[1])
@@ -66,6 +69,13 @@ class LayerwiseChunk:
         return (
             previous is not None and previous[0] is dest and previous[1] is registration
         )
+
+
+def publish_npu_layer_ready(chunks, layer_id):
+    ready = torch.npu.Event()
+    ready.record()
+    for chunk in chunks:
+        chunk.publish(layer_id, ready)
 
 
 def layerwise_forward(batch, start_layer, end_layer):

@@ -64,6 +64,18 @@ def maybe_write_dsv4_extend(
     )
 
 
+def dsv4_c128_page_ids(req_to_token_pool, req_pool_idx, seq_len, prefix_len):
+    """C128 sidecar pages for the compressed suffix, including any zero slots."""
+    seq_len = max(0, int(seq_len))
+    prefix_len = max(0, min(int(prefix_len), seq_len))
+    page_size = req_to_token_pool.c128_page_size
+    lo = prefix_len // (128 * page_size)
+    hi = (seq_len // 128 + page_size - 1) // page_size
+    if hi <= lo:
+        return torch.empty(0, dtype=torch.int32, device="cpu")
+    return req_to_token_pool.req_to_c128_sidecar[req_pool_idx, lo:hi]
+
+
 def dsv4_state_payloads(
     req_to_token_pool,
     req_pool_idx: int,
@@ -84,21 +96,9 @@ def dsv4_state_payloads(
 
     from sglang.srt.disaggregation.base.conn import StateType
 
-    seq_len = max(0, int(seq_len))
-    prefix_len = max(0, min(int(prefix_len), seq_len))
-
     def c128_kv_pages():
-        c128_page_size = req_to_token_pool.c128_page_size
-        lo = prefix_len // (128 * c128_page_size)
-        hi = (seq_len // 128 + c128_page_size - 1) // c128_page_size
-        if hi <= lo:
-            return np.empty((0,), dtype=np.int32)
-        pages = (
-            req_to_token_pool.req_to_c128_sidecar[req_pool_idx, lo:hi]
-            .cpu()
-            .numpy()
-            .astype(np.int32)
-        )
+        pages = dsv4_c128_page_ids(req_to_token_pool, req_pool_idx, seq_len, prefix_len)
+        pages = pages.cpu().numpy().astype(np.int32)
         return pages[pages > 0]
 
     return {StateType.DSV4_C128: c128_kv_pages}

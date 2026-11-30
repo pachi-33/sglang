@@ -338,6 +338,43 @@ class TestMultiStepDraftCompressedLocs(unittest.TestCase):
 
 
 class TestC4StateTransferLayout(unittest.TestCase):
+    def test_layerwise_event_follows_last_store_and_precedes_attention(self):
+        for ratio, save_kv in ((0, True), (4, False), (128, True)):
+            with self.subTest(ratio=ratio, save_kv=save_kv):
+                order = []
+                event = SimpleNamespace(record=lambda: order.append("ready"))
+                chunk = SimpleNamespace(
+                    publish=lambda layer, ev: order.append((layer, ev))
+                )
+                backend = SimpleNamespace(
+                    _dsv4_has_low_ratio=False,
+                    store_cache=lambda **_: order.append("store"),
+                    _forward_swa=lambda *_: order.append("swa"),
+                    _forward_compressed=lambda *_: order.append("compressed"),
+                )
+                batch = SimpleNamespace(
+                    forward_mode=SimpleNamespace(is_idle=lambda: False),
+                    layerwise_chunks=(chunk,),
+                )
+                with patch.object(
+                    torch, "npu", SimpleNamespace(Event=lambda: event), create=True
+                ):
+                    DeepseekV4AscendAttnBackend.forward(
+                        backend,
+                        None,
+                        None,
+                        None,
+                        SimpleNamespace(layer_id=7),
+                        batch,
+                        compress_ratio=ratio,
+                        save_kv_cache=save_kv,
+                    )
+                self.assertEqual(
+                    order,
+                    (["store"] if save_kv else [])
+                    + ["ready", (7, event), "compressed" if ratio else "swa"],
+                )
+
     @staticmethod
     def _pool(stage_layers, c4_layers, c128_layers=(), ring_size=8):
         pool = DSV4NPUTokenToKVPool.__new__(DSV4NPUTokenToKVPool)

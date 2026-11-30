@@ -1155,6 +1155,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     and model_runner.prefill_attention_backend_str == "ascend"
                     and is_glm_moe_dsa(model_runner.model_config.hf_config)
                 )
+                or (
+                    _is_npu
+                    and model_runner.prefill_attention_backend_str == "dsv4"
+                    and model_runner.model_config.hf_config.model_type == "deepseek_v4"
+                )
             )
         ):
             ret.layerwise_requests = list(

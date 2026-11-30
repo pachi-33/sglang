@@ -63,7 +63,10 @@ from sglang.srt.configs.model_config import (
     is_glm_moe_dsa,
     mla_attention_dcp_size,
 )
-from sglang.srt.disaggregation.layerwise import layerwise_forward
+from sglang.srt.disaggregation.layerwise import (
+    layerwise_forward,
+    publish_npu_layer_ready,
+)
 from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -2968,10 +2971,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         if _is_npu and forward_batch.layerwise_chunks:
             # Ascend attention has joined its KV/indexer writes onto the
             # current compute stream. This layer's MoE can overlap the send.
-            ready = torch.npu.Event()
-            ready.record()
-            for chunk in forward_batch.layerwise_chunks:
-                chunk.publish(self.layer_id, ready)
+            publish_npu_layer_ready(forward_batch.layerwise_chunks, self.layer_id)
         if isinstance(hidden_states, tuple):
             hidden_states, topk_indices = hidden_states
         else:
