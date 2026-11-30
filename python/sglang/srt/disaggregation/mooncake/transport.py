@@ -116,6 +116,20 @@ class MooncakeTransport(Transport):
     ) -> MooncakeHandle:
         return self.write_all(remote, [Copy(src=src, dst=dst, ranges=ranges)])[0]
 
+    def batch_addresses(self, remote: MooncakeRemoteBuffers, copies: Sequence[Copy]):
+        """Resolve registered buffers and byte ranges for one native transfer."""
+        # uint64: XPU pointers can set bit 63.
+        src_addrs = [
+            np.uint64(self._registrations[c.src][0]) + c.ranges[:, 0] for c in copies
+        ]
+        dst_addrs = [np.uint64(remote.bases[c.dst]) + c.ranges[:, 1] for c in copies]
+        lengths = [c.ranges[:, 2] for c in copies]
+        return (
+            np.concatenate(src_addrs).tolist(),
+            np.concatenate(dst_addrs).tolist(),
+            np.concatenate(lengths).tolist(),
+        )
+
     def write_all(
         self, remote: MooncakeRemoteBuffers, copies: Sequence[Copy]
     ) -> List[MooncakeHandle]:
@@ -123,17 +137,9 @@ class MooncakeTransport(Transport):
         An empty copy list returns no handles."""
         if not copies:
             return []
-        # uint64: XPU pointers can set bit 63.
-        src_addrs = [
-            np.uint64(self._registrations[c.src][0]) + c.ranges[:, 0] for c in copies
-        ]
-        dst_addrs = [np.uint64(remote.bases[c.dst]) + c.ranges[:, 1] for c in copies]
-        lengths = [c.ranges[:, 2] for c in copies]
         ret = self._engine.batch_transfer_sync(
             remote.session_id,
-            np.concatenate(src_addrs).tolist(),
-            np.concatenate(dst_addrs).tolist(),
-            np.concatenate(lengths).tolist(),
+            *self.batch_addresses(remote, copies),
             # Decode waits on every PD write, so all of them ride the foreground lane.
             TransferIntent.FOREGROUND,
         )

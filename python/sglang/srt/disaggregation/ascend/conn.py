@@ -1,23 +1,30 @@
 import concurrent.futures
 import logging
+import threading
 from typing import List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
+import torch
 
 from sglang.srt.disaggregation.ascend.transfer_engine import AscendTransferEngine
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.utils import group_concurrent_contiguous
-from sglang.srt.disaggregation.mooncake.buffers import group_units
+from sglang.srt.disaggregation.layerwise import LayerwiseChunk
+from sglang.srt.disaggregation.mooncake.buffers import MooncakeBufferKey, group_units
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVBootstrapServer,
     MooncakeKVManager,
     MooncakeKVReceiver,
     MooncakeKVSender,
+    PeerBuffers,
     _DcpIndexK,
 )
 from sglang.srt.disaggregation.transport.base import Copy
-from sglang.srt.disaggregation.utils import resolve_dcp_dst_entry_indices
+from sglang.srt.disaggregation.utils import (
+    build_transfer_entry_pairs,
+    resolve_dcp_dst_entry_indices,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
 
@@ -85,6 +92,11 @@ def _build_page_interleaved_dcp_plan(
     )
 
 
+class _AscendLayerwisePeer(PeerBuffers, frozen=True):
+    # PP-local layers in execution order, each with its (src, dst, page bytes) entries.
+    layer_entries: list[list[tuple[MooncakeBufferKey, MooncakeBufferKey, int]]]
+
+
 class AscendKVManager(MooncakeKVManager):
     def __init__(
         self,
@@ -97,7 +109,102 @@ class AscendKVManager(MooncakeKVManager):
         self._dcp_remote_decode_layout = (
             None if dcp_remote_decode_layout is None else list(dcp_remote_decode_layout)
         )
+        self._worker_streams = threading.local()
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
+
+    def _supports_layerwise(self, server_args) -> bool:
+        if not (
+            (self.is_mla_backend or self.is_hybrid_mla_backend)
+            and self.kv_args.kv_layer_ids
+            and self.dcp_size == 1
+            and not get_parallel().enable_dsa_cache_layer_split
+        ):
+            return False
+        if not hasattr(self.engine.engine, "batch_transfer_async_write_submit"):
+            logger.warning(
+                "Ascend layerwise KV needs memfabric_hybrid with stream-based "
+                "batch writes. Using the ordinary chunk transfer."
+            )
+            return False
+        return True
+
+    def _import_peer(self, session_id, reg):
+        peer = super()._import_peer(session_id, reg)
+        if self.layerwise_slots is None or reg.requires_dcp_relayout:
+            return peer
+        args = self.kv_args
+        num_draft = args.num_draft_entries
+        if (
+            not reg.dst_kv_layer_ids
+            or len(reg.dst_kv_item_lens) != len(peer.keys.kv)
+            or reg.num_draft_entries is None
+            or (num_draft and num_draft != reg.num_draft_entries)
+        ):
+            return peer
+        first, end = args.prefill_start_layer, args.prefill_end_layer
+        n_target = len(args.kv_data_ptrs) - num_draft
+        n_dst_target = len(peer.keys.kv) - reg.num_draft_entries
+        if (
+            end is None
+            or set(args.kv_layer_ids[:n_target]) != set(range(first, end))
+            or sum(first <= lid < end for lid in reg.dst_kv_layer_ids[:n_dst_target])
+            != n_target
+        ):
+            return peer
+        try:
+            pairs = build_transfer_entry_pairs(
+                args.kv_layer_ids,
+                reg.dst_kv_layer_ids,
+                len(self._local_keys.kv),
+                len(peer.keys.kv),
+            )
+        except RuntimeError:
+            return peer
+        entries = [[] for _ in range(first, end)]
+        for i, j in pairs:
+            size = args.kv_item_lens[i]
+            if (
+                size <= 0
+                or size != reg.dst_kv_item_lens[j]
+                or (i < n_target) != (j < n_dst_target)
+            ):
+                return peer
+            if i < n_target:
+                entries[args.kv_layer_ids[i] - first].append(
+                    (self._local_keys.kv[i], peer.keys.kv[j], size)
+                )
+        return _AscendLayerwisePeer(peer.remote, peer.keys, entries)
+
+    def _send_layerwise_kvcache(self, session_id, src_indices, dst_indices, chunk):
+        peer = self._peers[session_id]
+        if not isinstance(peer, _AscendLayerwisePeer):
+            return -1
+        units = group_units(*group_concurrent_contiguous(src_indices, dst_indices))
+        stream = getattr(self._worker_streams, "stream", None)
+        if stream is None:
+            stream = self._worker_streams.stream = torch.npu.Stream(
+                device=self.kv_args.gpu_id
+            )
+        try:
+            for layer, entries in enumerate(peer.layer_entries, chunk.start_layer):
+                if not chunk.wait_layer(layer, stream):
+                    return -1
+                copies = [
+                    Copy(src=src, dst=dst, ranges=units * size)
+                    for src, dst, size in entries
+                ]
+                status = self.engine.engine.batch_transfer_async_write_submit(
+                    session_id,
+                    *self.transport.batch_addresses(peer.remote, copies),
+                    stream.npu_stream,
+                )
+                if status != 0:
+                    return status
+        finally:
+            # Queued writes still own the source and destination pages,
+            # including after a partial submission or a forward error.
+            stream.synchronize()
+        return 0
 
     def _uses_page_interleaved_dcp(self) -> bool:
         return (
@@ -253,6 +360,7 @@ class AscendKVManager(MooncakeKVManager):
         dst_kv_item_len: Optional[int] = None,
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
+        layerwise: Optional[LayerwiseChunk] = None,
     ):
         if dst_device_kv_indices is not None:
             raise NotImplementedError(
@@ -262,12 +370,22 @@ class AscendKVManager(MooncakeKVManager):
         self._validate_envelope_kv_layout(
             dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
         )
-        # Hybrid MLA prefill stages expose PP-local entries, while a PP=1
-        # decode peer registers all model layers. Pair only this layout by
-        # global layer id; every other Ascend layout keeps the legacy path.
-        if self.is_hybrid_mla_backend and (
-            self.pp_size > 1 or get_parallel().enable_dsa_cache_layer_split
-        ):
+        if layerwise is not None:
+            try:
+                return self._send_layerwise_kvcache(
+                    mooncake_session_id, prefill_kv_indices, dst_kv_indices, layerwise
+                )
+            except Exception:
+                logger.exception(
+                    "Ascend layerwise KV transfer failed for %s", mooncake_session_id
+                )
+                return -1
+        # A PP=1 decode can expose more entries per buffer group than this
+        # prefill stage. Sparse indexer and draft groups have their own spans.
+        if (
+            self.is_hybrid_mla_backend
+            and (self.pp_size > 1 or get_parallel().enable_dsa_cache_layer_split)
+        ) or (self.is_mla_backend and dst_layer_ids and self.kv_args.kv_layer_ids):
             return self._send_kvcache_generic(
                 mooncake_session_id=mooncake_session_id,
                 item_lens=self.kv_args.kv_item_lens,
@@ -514,7 +632,12 @@ class AscendKVManager(MooncakeKVManager):
 
 
 class AscendKVSender(MooncakeKVSender):
-    pass
+    def _supports_layerwise_peer(self, reg, first, end):
+        peer = self.kv_mgr._peers.get(reg.mooncake_session_id)
+        return (
+            isinstance(peer, _AscendLayerwisePeer)
+            and len(peer.layer_entries) == end - first
+        )
 
 
 class AscendKVReceiver(MooncakeKVReceiver):

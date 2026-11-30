@@ -63,6 +63,7 @@ from sglang.srt.configs.model_config import (
     is_glm_moe_dsa,
     mla_attention_dcp_size,
 )
+from sglang.srt.disaggregation.layerwise import layerwise_forward
 from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -2964,6 +2965,13 @@ class DeepseekV2DecoderLayer(nn.Module):
                 input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
                 prev_topk_indices=prev_topk_indices,
             )
+        if _is_npu and forward_batch.layerwise_chunks:
+            # Ascend attention has joined its KV/indexer writes onto the
+            # current compute stream. This layer's MoE can overlap the send.
+            ready = torch.npu.Event()
+            ready.record()
+            for chunk in forward_batch.layerwise_chunks:
+                chunk.publish(self.layer_id, ready)
         if isinstance(hidden_states, tuple):
             hidden_states, topk_indices = hidden_states
         else:
@@ -3339,31 +3347,36 @@ class DeepseekV2Model(nn.Module):
                 normal_end_layer = normal_start_layer = 0
         # Append-compatible, so the shared capture path below is unchanged.
         aux_hidden_states = AuxHiddenStatePacker(len(self.layers_to_capture))
-        for i in range(normal_start_layer, normal_end_layer):
-            # NOTE: torch dynamo does not support graph break in context manager
-            ctx = (
-                nullcontext()
-                if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
-                else get_global_expert_distribution_recorder().with_current_layer(i)
-            )
-            with ctx:
-                layer = self.layers[i]
-                (hidden_states, topk_indices) = layer(
-                    positions,
-                    hidden_states,
-                    forward_batch,
-                    zero_allocator,
-                    gemm_output_zero_allocator,
-                    llama_4_scaling,
-                    prev_topk_indices=index_topk_share.topk_indices,
-                    captured_last_layer_outputs=aux_hidden_states
-                    if i in self.layers_to_capture
-                    else None,
-                    next_full_attention_layer_id=self.next_full_attention_layer_id.get(
-                        i
-                    ),
+        with (
+            layerwise_forward(forward_batch, self.start_layer, self.end_layer)
+            if _is_npu
+            else nullcontext()
+        ):
+            for i in range(normal_start_layer, normal_end_layer):
+                # NOTE: torch dynamo does not support graph break in context manager
+                ctx = (
+                    nullcontext()
+                    if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+                    else get_global_expert_distribution_recorder().with_current_layer(i)
                 )
-                index_topk_share.update(topk_indices)
+                with ctx:
+                    layer = self.layers[i]
+                    (hidden_states, topk_indices) = layer(
+                        positions,
+                        hidden_states,
+                        forward_batch,
+                        zero_allocator,
+                        gemm_output_zero_allocator,
+                        llama_4_scaling,
+                        prev_topk_indices=index_topk_share.topk_indices,
+                        captured_last_layer_outputs=aux_hidden_states
+                        if i in self.layers_to_capture
+                        else None,
+                        next_full_attention_layer_id=self.next_full_attention_layer_id.get(
+                            i
+                        ),
+                    )
+                    index_topk_share.update(topk_indices)
 
         if normal_end_layer != self.end_layer:
             hidden_states = model_forward_stages(

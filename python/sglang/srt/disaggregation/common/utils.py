@@ -39,6 +39,7 @@ class TransferKVChunk:
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
     layerwise: Optional[object] = None
+    covered_by: Optional[object] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

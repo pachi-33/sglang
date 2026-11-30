@@ -49,6 +49,7 @@ from sglang.kernels.ops.attention.clamp_position import clamp_position
 from sglang.kernels.ops.attention.position import compute_position_triton
 from sglang.kernels.ops.memory.small_copy import write_host_ints
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.model_config import is_glm_moe_dsa
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import (
@@ -1143,11 +1144,22 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             envs.SGLANG_DISAGG_LAYERWISE.get()
             and batch.forward_mode == ForwardMode.EXTEND
             and batch.out_cache_loc is not None
-            and batch.out_cache_loc.is_cuda
-            and model_runner.prefill_attention_backend_str == "torch_native"
             and not model_runner.is_draft_worker
+            and (
+                (
+                    batch.out_cache_loc.is_cuda
+                    and model_runner.prefill_attention_backend_str == "torch_native"
+                )
+                or (
+                    _is_npu
+                    and model_runner.prefill_attention_backend_str == "ascend"
+                    and is_glm_moe_dsa(model_runner.model_config.hf_config)
+                )
+            )
         ):
-            ret.layerwise_requests = list(zip(batch.reqs, batch.prefix_lens, batch.extend_lens))
+            ret.layerwise_requests = list(
+                zip(batch.reqs, batch.prefix_lens, batch.extend_lens)
+            )
         ret._maybe_init_non_generation_fields(batch)
 
         device = model_runner.device

@@ -105,7 +105,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.device import async_d2h
+from sglang.srt.utils.device import async_d2h, create_device_event
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -458,7 +458,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Peers already cleared at registration; skip the per-transfer check.
             self.state_strides_validated: Set[str] = set()
             self.session_lock = threading.Lock()
-            self.start_prefill_thread()
             # Determine the number of threads to use for kv sender
             cpu_count = os.cpu_count()
             transfer_thread_pool_size = (
@@ -469,19 +468,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
             if (
                 envs.SGLANG_DISAGG_LAYERWISE.get()
-                and os.environ.get("MC_FORCE_TCP") == "1"
-                and get_device().device == "cuda"
-                and get_schedule().disable_overlap_schedule
+                and self._supports_layerwise(server_args)
                 and not get_schedule().enable_mixed_chunk
-                and not server_args.speculative_algorithm
                 and not get_memory().enable_unified_memory
-                and self.attn_tp_size == self.attn_cp_size == self.kv_shard_size == 1
+                and self.attn_cp_size == self.kv_shard_size == 1
                 and not self.enable_all_cp_ranks_for_transfer
                 and not self.enable_staging
-                and not self.is_mla_backend
-                and not self.is_hybrid_mla_backend
                 and not enable_custom_mem_pool
-                and self.kv_args.page_size == 1
                 and self.max_transfer_batch_indices <= 0
             ):
                 # Admission is non-blocking. Each accepted chunk queues one
@@ -489,6 +482,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self.layerwise_slots = threading.BoundedSemaphore(
                     2 * transfer_queue_size
                 )
+            self.start_prefill_thread()
             self.transfer_queues: List[FastQueue] = [
                 FastQueue() for _ in range(transfer_queue_size)
             ]
@@ -553,6 +547,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if self.enable_staging:
                 self._init_staging_allocator()
             self.start_decode_thread()
+
+    def _supports_layerwise(self, server_args: ServerArgs) -> bool:
+        return (
+            get_device().device == "cuda"
+            and os.environ.get("MC_FORCE_TCP") == "1"
+            and get_schedule().disable_overlap_schedule
+            and not server_args.speculative_algorithm
+            and not self.is_mla_backend
+            and not self.is_hybrid_mla_backend
+            and self.attn_tp_size == self.kv_args.page_size == 1
+        )
 
     def init_engine(self):
         self.engine = get_mooncake_transfer_engine()
@@ -1103,10 +1108,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self.state_layout_rejections[mooncake_session_id] = mismatch
             elif fully_checked:
                 self.state_strides_validated.add(mooncake_session_id)
-            self.decode_kv_args_table[mooncake_session_id] = decode_kv_args
             self._peers[mooncake_session_id] = self._import_peer(
                 mooncake_session_id, decode_kv_args
             )
+            self.decode_kv_args_table[mooncake_session_id] = decode_kv_args
         return mismatch
 
     def _reject_decode_without_fan_in(
@@ -1712,6 +1717,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if not self.enable_deferred_decode_kv_release:
                     return ret
         return ret
+
+    def _send_remaining_draft_kv(self, reg, src_indices, dst_indices, executor):
+        # The eager target wrote its pages earlier. The draft runner produces
+        # its KV later, before the scheduler queues the ordinary send.
+        n = self.kv_args.num_draft_entries
+        if not n:
+            return 0
+        return self._send_kvcache_generic(
+            reg.mooncake_session_id,
+            self.kv_args.kv_item_lens[-n:],
+            src_indices,
+            dst_indices,
+            executor,
+            src_layer_ids=self.kv_args.kv_layer_ids[-n:],
+            dst_layer_ids=reg.dst_kv_layer_ids[-n:],
+            src_keys=self._local_keys.kv[-n:],
+            dst_keys=self._peers[reg.mooncake_session_id].keys.kv[-n:],
+        )
 
     def send_kvcache(
         self,
@@ -3556,6 +3579,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or skip_kv
                         ):
                             ret = 0
+                        elif (
+                            kv_chunk.covered_by is not None
+                            and kv_chunk.covered_by.covers(
+                                req, target_rank_registration_info
+                            )
+                        ):
+                            ret = self._send_remaining_draft_kv(
+                                target_rank_registration_info,
+                                kv_chunk.prefill_kv_indices,
+                                chunked_dst_kv_indice,
+                                executor,
+                            )
                         elif is_dcp_transfer:
                             dcp_token_item_lens = (
                                 target_rank_registration_info.dcp_token_item_lens
@@ -3609,6 +3644,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
                                 layerwise=kv_chunk.layerwise,
                             )
+                            if kv_chunk.layerwise is not None and ret == 0:
+                                kv_chunk.layerwise.mark_sent(
+                                    req, target_rank_registration_info
+                                )
                         elif self.kv_args.main_kv_page_row:
                             ret = self.send_kvcache_page_row_slice(
                                 mooncake_session_id=req.mooncake_session_id,
@@ -4060,6 +4099,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
         layerwise: Optional[LayerwiseChunk] = None,
+        covered_by: Optional[LayerwiseChunk] = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
@@ -4111,6 +4151,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 indices_event=indices_event,
                 send_record=self.send_record(bootstrap_room),
                 layerwise=layerwise,
+                covered_by=covered_by,
             )
         )
         self.note_send_enqueued(bootstrap_room)
@@ -4305,53 +4346,75 @@ class MooncakeKVSender(CommonKVSender):
 
     _layerwise_pending = None
 
-    def begin_layerwise(self, req, prefix, length, src_pages, first, end):
+    def _supports_layerwise_peer(self, reg, first, end):
+        return (
+            reg.dst_attn_tp_size == 1
+            and not reg.num_draft_entries
+            and len(self.kv_mgr.kv_args.kv_data_ptrs) == 2 * (end - first)
+        )
+
+    def begin_layerwise(self, req, prefix, length, src_tokens, first, end):
         mgr = self.kv_mgr
         room = self.bootstrap_room
         slots = mgr.layerwise_slots
-        if slots is None or length <= 0 or req.start_send_idx != prefix:
-            return None
-        start = prefix - req.disagg_decode_prefix_len
-        stop = start + length
         if (
-            start != self.curr_idx
+            slots is None
+            or length <= 0
+            or src_tokens.numel() != length
+            or req.start_send_idx != prefix
+        ):
+            return None
+        page_size = mgr.kv_args.page_size
+        decode_prefix = req.disagg_decode_prefix_len
+        if prefix < decode_prefix or prefix % page_size or decode_prefix % page_size:
+            return None
+        start = (prefix - decode_prefix) // page_size
+        if prefix + length > len(req.origin_input_ids):
+            return None
+        pages = length // page_size
+        if prefix + length == len(req.origin_input_ids) and length % page_size:
+            pages += 1
+        stop = start + pages
+        if (
+            not pages
+            or start != self.curr_idx
             or stop > self.num_kv_indices
             or (self._layerwise_pending and start in self._layerwise_pending)
             or mgr.kv_args.prefill_start_layer != first
-            or len(mgr.kv_args.kv_data_ptrs) != 2 * (end - first)
         ):
             return None
-        peers = list(mgr.transfer_infos.get(room, {}).values())
-        if len(peers) != 1 or peers[0].is_dummy:
+        peers = [p for p in mgr.transfer_infos.get(room, {}).values() if not p.is_dummy]
+        if not peers:
             return None
-        peer = peers[0]
-        reg = mgr.decode_kv_args_table.get(peer.mooncake_session_id)
-        if (
-            reg is None
-            or reg.dst_attn_tp_size != 1
-            or reg.requires_dcp_relayout
-            or reg.num_draft_entries
-            or peer.dst_device_kv_indices is not None
-            or len(peer.dst_kv_indices) < stop
-            or not slots.acquire(blocking=False)
-        ):
+        for peer in peers:
+            reg = mgr.decode_kv_args_table.get(peer.mooncake_session_id)
+            if (
+                reg is None
+                or reg.requires_dcp_relayout
+                or peer.dst_device_kv_indices is not None
+                or len(peer.dst_kv_indices) < stop
+                or not self._supports_layerwise_peer(reg, first, end)
+            ):
+                return None
+        if not slots.acquire(blocking=False):
             return None
         chunk = LayerwiseChunk(first, end, slice(start, stop), slots)
         try:
-            # One immutable host index array for all layers. The worker's first
-            # CUDA fence covers both this copy and the attention's KV stores.
-            # The page-move ledger waits on this next FIFO send, the same
-            # (sender, queued-before) contract as the scheduler's bulk path.
+            src_pages = src_tokens
+            if page_size > 1:
+                src_pages = src_tokens[: pages * page_size : page_size] // page_size
+            # The page-move ledger waits on this FIFO send, just as it does
+            # for the normal chunk. Copy the physical page IDs to host once.
             record_network_transfer(
                 mgr.layerwise_storage,
                 req,
                 peer=(self, mgr.send_counts(room)[0]),
                 writes=False,
                 page_indices=src_pages,
-                page_size=1,
+                page_size=page_size,
             )
             indices = async_d2h(src_pages.to(torch.int32))
-            copied = torch.cuda.Event()
+            copied = create_device_event(src_pages.device)
             copied.record()
             queued = mgr.add_transfer_request(
                 room,
@@ -4401,11 +4464,12 @@ class MooncakeKVSender(CommonKVSender):
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
     ):
-        covered = False
+        covered = None
         if self._layerwise_pending:
             stop = self.curr_idx + len(kv_indices)
             chunk = self._layerwise_pending.get(self.curr_idx)
-            covered = bool(chunk and chunk.complete and chunk.page_slice.stop == stop)
+            if chunk and chunk.complete and chunk.page_slice.stop == stop:
+                covered = chunk
             # A split/merged normal send safely rewrites the logical range.
             # All writes to this peer use the same worker FIFO.
             for start, pending in list(self._layerwise_pending.items()):
@@ -4417,7 +4481,7 @@ class MooncakeKVSender(CommonKVSender):
             state_indices=state_indices,
             num_kv_tokens=num_kv_tokens,
             indices_event=indices_event,
-            kv_already_sent=covered,
+            covered_by=covered,
         )
 
 

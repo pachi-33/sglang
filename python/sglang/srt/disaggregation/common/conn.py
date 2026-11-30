@@ -2657,7 +2657,7 @@ class CommonKVSender(BaseKVSender):
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
         *,
-        kv_already_sent: bool = False,
+        covered_by=None,
     ):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
@@ -2680,7 +2680,7 @@ class CommonKVSender(BaseKVSender):
         self._early_send_wait_event = None
         self.kv_mgr.add_transfer_request(
             self.bootstrap_room,
-            np.empty(0, dtype=np.int32) if kv_already_sent else kv_indices,
+            kv_indices,
             index_slice,
             is_last_chunk,
             aux_index=self.aux_index if is_last_chunk else None,
@@ -2689,6 +2689,7 @@ class CommonKVSender(BaseKVSender):
             wait_event=wait_event,
             indices_event=indices_event,
             trace_ctx=self.trace_ctx.copy_for_thread(),
+            **({"covered_by": covered_by} if covered_by is not None else {}),
         )
         self._record_transfer_indices(kv_indices, state_indices)
 

@@ -1,9 +1,15 @@
-"""Layer-ready handoff between an eager Qwen prefill and its Mooncake worker."""
+"""Layer-ready handoff between eager prefill and the KV transfer worker."""
 
 import threading
+from contextlib import contextmanager, nullcontext
 from queue import SimpleQueue
 
 import torch
+
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
+from sglang.srt.utils.device import is_device_stream_capturing
 
 
 class LayerwiseChunk:
@@ -13,6 +19,8 @@ class LayerwiseChunk:
         self.page_slice = page_slice
         self._slots = slots
         self._events = SimpleQueue()
+        self._ready = []
+        self._sent_to = {}
         self.worker = None
         self.done = threading.Event()
         self.complete = False
@@ -25,23 +33,58 @@ class LayerwiseChunk:
         self.complete = success
         self._events.put(None)
 
-    def wait_layer(self, layer_id):
-        item = self._events.get()
-        if item is None or item[0] != layer_id:
+    def wait_layer(self, layer_id, stream=None):
+        # The worker visits each real decode peer in turn. Retain events so
+        # replicated MLA peers can all wait on the same producer.
+        offset = layer_id - self.start_layer
+        if offset < 0 or offset > len(self._ready):
             return False
-        item[1].synchronize()
+        if offset == len(self._ready):
+            item = self._events.get()
+            if item is None or item[0] != layer_id:
+                self._events.put(None)
+                return False
+            self._ready.append(item[1])
+        event = self._ready[offset]
+        if stream is None:
+            event.synchronize()
+        else:
+            stream.wait_event(event)
         return True
 
     def worker_finished(self):
         self._slots.release()
         self.done.set()
 
+    def mark_sent(self, dest, registration):
+        self._sent_to[dest.mooncake_session_id] = (dest, registration)
 
-def prepare_chunks(batch, start_layer, end_layer):
-    if not batch.layerwise_requests or torch.cuda.is_current_stream_capturing():
-        return ()
+    def covers(self, dest, registration):
+        # A retried bootstrap or re-registration can replace the page indices
+        # or the buffer addresses between this send and the final chunk.
+        previous = self._sent_to.get(dest.mooncake_session_id)
+        return (
+            previous is not None and previous[0] is dest and previous[1] is registration
+        )
+
+
+def layerwise_forward(batch, start_layer, end_layer):
+    if (
+        not batch.layerwise_requests
+        or batch.can_run_tbo
+        or torch.compiler.is_compiling()
+        or is_in_prefill_graph_scope()
+        or is_device_stream_capturing(batch.out_cache_loc.device)
+    ):
+        return nullcontext()
+    return _publish_chunks(batch, start_layer, end_layer)
+
+
+@contextmanager
+def _publish_chunks(batch, start_layer, end_layer):
     chunks = []
     offset = 0
+    success = False
     try:
         for req, prefix, length in batch.layerwise_requests:
             begin = getattr(req.disagg_kv_sender, "begin_layerwise", None)
@@ -57,8 +100,10 @@ def prepare_chunks(batch, start_layer, end_layer):
                 if chunk is not None:
                     chunks.append(chunk)
             offset += length
-    except BaseException:
+        batch.layerwise_chunks = tuple(chunks)
+        yield
+        success = True
+    finally:
         for chunk in chunks:
-            chunk.close(False)
-        raise
-    return tuple(chunks)
+            chunk.close(success)
+        batch.layerwise_chunks = ()
