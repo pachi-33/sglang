@@ -1405,6 +1405,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         self._raise_if_native_kv_cache_disabled()
         layer_id = layer.layer_id
         self._set_kv_buffer_npu(layer, layer_id, loc, cache_k, cache_v)
+        if (hook := self._layerwise_kv_hook) is not None:
+            hook(layer_id)
 
     def _set_kv_buffer_npu(
         self,
@@ -1494,6 +1496,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
         self._set_kv_buffer_npu(layer, layer_id, loc, cache_k_nope, cache_k_rope)
+        if (hook := self._layerwise_kv_hook) is not None:
+            hook(layer_id)
 
     def _set_fia_nz_kv_buffer(
         self,

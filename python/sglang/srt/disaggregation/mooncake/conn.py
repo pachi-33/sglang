@@ -4024,6 +4024,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and self.kv_shard_size <= 1
         )
 
+    def supports_layerwise_for_room(self, bootstrap_room: int) -> bool:
+        if not self.supports_layerwise_send:
+            return False
+        for peer, info in self.transfer_infos.get(bootstrap_room, {}).items():
+            if (
+                not info.is_dummy
+                and self.decode_kv_args_table[peer].requires_dcp_relayout
+            ):
+                return False
+        return True
+
     def add_transfer_request(
         self,
         bootstrap_room: int,

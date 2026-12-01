@@ -1810,7 +1810,10 @@ class SchedulerDisaggregationPrefillMixin:
             if req.pending_bootstrap:
                 continue
             sender = req.disagg_kv_sender
-            if not getattr(sender.kv_mgr, "supports_layerwise_send", False):
+            if not (
+                hasattr(sender.kv_mgr, "supports_layerwise_for_room")
+                and sender.kv_mgr.supports_layerwise_for_room(req.bootstrap_room)
+            ):
                 continue
             cached_end = req.prefix_len - req.host_hit_length
             if cached_end > req.start_send_idx:

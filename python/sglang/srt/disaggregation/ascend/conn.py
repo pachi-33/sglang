@@ -241,6 +241,44 @@ class AscendKVManager(MooncakeKVManager):
         layers_current_pp_stage = len(src_kv_ptrs)
         return src_kv_ptrs, sliced_dst_kv_ptrs, layers_current_pp_stage
 
+    def _filter_layer_params(
+        self,
+        layers_params: List[Tuple[int, int, int]],
+        layer_ids: Tuple[int, ...],
+    ) -> List[Tuple[int, int, int]]:
+        start = self.kv_args.prefill_start_layer
+        layer_set = set(layer_ids)
+        mla_ratios = getattr(self.kv_args, "mla_compression_ratios", None)
+        if mla_ratios:
+            end = self.kv_args.prefill_end_layer
+            c4_layers = [lid for lid in range(start, end) if mla_ratios[lid] == 4]
+            c4_count = len(c4_layers)
+            if c4_count == 0:
+                return []
+            local_idxs = [i for i, lid in enumerate(c4_layers) if lid in layer_set]
+            num_groups = len(layers_params) // c4_count
+            return [
+                layers_params[g * c4_count + i]
+                for g in range(num_groups)
+                for i in local_idxs
+            ]
+        if self.is_mla_backend:
+            num_groups = getattr(self.kv_args, "kv_buf_groups", 1)
+            src_layers = len(layers_params) // num_groups
+            local_idxs = [
+                lid - start for lid in layer_ids if 0 <= lid - start < src_layers
+            ]
+            return [
+                layers_params[g * src_layers + i]
+                for g in range(num_groups)
+                for i in local_idxs
+            ]
+        num_layers = len(layers_params) // 2
+        local_idxs = [lid - start for lid in layer_ids if 0 <= lid - start < num_layers]
+        return [layers_params[i] for i in local_idxs] + [
+            layers_params[num_layers + i] for i in local_idxs
+        ]
+
     def send_kvcache(
         self,
         mooncake_session_id: str,
@@ -253,6 +291,8 @@ class AscendKVManager(MooncakeKVManager):
         dst_kv_item_len: Optional[int] = None,
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
+        layer_ids: Optional[Tuple[int, ...]] = None,
+        layout_cache: Optional[dict] = None,
     ):
         if dst_device_kv_indices is not None:
             raise NotImplementedError(
@@ -278,12 +318,19 @@ class AscendKVManager(MooncakeKVManager):
                 dst_layer_ids=dst_layer_ids,
                 src_keys=self._local_keys.kv,
                 dst_keys=self._peers[mooncake_session_id].keys.kv,
+                layer_ids=layer_ids,
+                layout_cache=layout_cache,
             )
 
-        # Group by indices
-        prefill_kv_blocks, dst_kv_blocks = group_concurrent_contiguous(
-            prefill_kv_indices, dst_kv_indices
-        )
+        if layout_cache is not None and mooncake_session_id in layout_cache:
+            kv_units = layout_cache[mooncake_session_id]
+        else:
+            prefill_kv_blocks, dst_kv_blocks = group_concurrent_contiguous(
+                prefill_kv_indices, dst_kv_indices
+            )
+            kv_units = group_units(prefill_kv_blocks, dst_kv_blocks)
+            if layout_cache is not None:
+                layout_cache[mooncake_session_id] = kv_units
 
         src_entries = list(range(len(self.kv_args.kv_data_ptrs)))
         dst_entries = list(range(len(dst_kv_ptrs)))
@@ -336,7 +383,11 @@ class AscendKVManager(MooncakeKVManager):
                 for layer_id in src_entries
             ]
 
-        kv_units = group_units(prefill_kv_blocks, dst_kv_blocks)
+        if layer_ids is not None:
+            layers_params = self._filter_layer_params(layers_params, layer_ids)
+            if not layers_params:
+                return 0
+
         local_kv_keys = self._local_keys.kv
         peer_kv_keys = self._peers[mooncake_session_id].keys.kv
 
