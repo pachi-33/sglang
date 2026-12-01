@@ -38,8 +38,8 @@ class TransferKVChunk:
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
-    # When set, transfer only this global layer's KV entries.
-    layer_id: Optional[int] = None
+    # When set, transfer only these global layers' KV entries.
+    layer_ids: Optional[Tuple[int, ...]] = None
     # Shared per-chunk cache of (kv_units, device_kv_units) across layers.
     layout_cache: Optional[dict] = None
 

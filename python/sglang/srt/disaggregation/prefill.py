@@ -1852,14 +1852,19 @@ class SchedulerDisaggregationPrefillMixin:
             yield
             return
 
-        def on_layer_written(layer_id: int) -> None:
+        group_size = max(1, envs.SGLANG_DISAGG_LAYERWISE_GROUP_SIZE.get())
+        pending_layers: List[int] = []
+
+        def flush_layers() -> None:
             ev = self.device_module.Event()
             ev.record(self.device_module.current_stream())
+            batch_layers = tuple(pending_layers)
+            pending_layers.clear()
             for entry in entries:
                 entry[0].send_layer(
                     entry[1],
                     index_slice=entry[2],
-                    layer_id=layer_id,
+                    layer_ids=batch_layers,
                     num_kv_tokens=entry[3],
                     wait_event=ev,
                     indices_event=entry[4],
@@ -1867,9 +1872,16 @@ class SchedulerDisaggregationPrefillMixin:
                 )
                 entry[4] = None
 
+        def on_layer_written(layer_id: int) -> None:
+            pending_layers.append(layer_id)
+            if len(pending_layers) >= group_size:
+                flush_layers()
+
         kv_pool._layerwise_kv_hook = on_layer_written
         try:
             yield
+            if pending_layers:
+                flush_layers()
         finally:
             kv_pool._layerwise_kv_hook = None
 

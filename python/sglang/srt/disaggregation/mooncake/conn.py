@@ -1354,7 +1354,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         *,
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
-        layer_id: Optional[int] = None,
+        layer_ids: Optional[Tuple[int, ...]] = None,
         layout_cache: Optional[dict] = None,
     ) -> int:
         """
@@ -1420,7 +1420,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             force_flat=force_flat,
             src_layer_ids=src_layer_ids,
             dst_layer_ids=dst_layer_ids,
-            layer_id=layer_id,
+            layer_ids=layer_ids,
         )
         if layers_params is None:
             return -1
@@ -1530,7 +1530,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         force_flat: bool,
         src_layer_ids: Optional[List[int]],
         dst_layer_ids: Optional[List[int]],
-        layer_id: Optional[int] = None,
+        layer_ids: Optional[Tuple[int, ...]] = None,
     ) -> Optional[List[Tuple[int, int, int]]]:
         """(src entry, dst entry, item_len) to copy, or None on a layout error."""
         src_entries = list(range(num_src_entries))
@@ -1555,12 +1555,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     num_dst_entries,
                     allow_positional_fallback=self.pp_size == 1,
                 )
+                layer_set = set(layer_ids) if layer_ids is not None else None
                 # An entry elided on either side moves no bytes and has no
                 # registered buffer to write into.
                 return [
                     (i, j, item_lens[i])
                     for i, j in pairs
-                    if (layer_id is None or src_layer_ids[i] == layer_id)
+                    if (layer_set is None or src_layer_ids[i] in layer_set)
                     and not is_elided_entry(
                         item_lens[i],
                         dst_item_lens,
@@ -1577,8 +1578,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     item_lens, dst_item_lens, state_type
                 )
             layer_range = (
-                [layer_id - self.kv_args.prefill_start_layer]
-                if layer_id is not None
+                [lid - self.kv_args.prefill_start_layer for lid in layer_ids]
+                if layer_ids is not None
                 else range(layers_current_pp_stage)
             )
             return [
@@ -1602,8 +1603,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             return None
         layer_range = (
-            [layer_id - self.kv_args.prefill_start_layer]
-            if layer_id is not None
+            [lid - self.kv_args.prefill_start_layer for lid in layer_ids]
+            if layer_ids is not None
             else range(layers_current_pp_stage)
         )
         return [
@@ -1695,7 +1696,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_item_len: Optional[int] = None,
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
-        layer_id: Optional[int] = None,
+        layer_ids: Optional[Tuple[int, ...]] = None,
         layout_cache: Optional[dict] = None,
     ):
         self._validate_envelope_kv_layout(
@@ -1742,7 +1743,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_device_entries=dst_device_entries,
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[mooncake_session_id].keys.kv,
-            layer_id=layer_id,
+            layer_ids=layer_ids,
             layout_cache=layout_cache,
         )
 
@@ -3579,7 +3580,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
                                 dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
-                                layer_id=kv_chunk.layer_id,
+                                layer_ids=kv_chunk.layer_ids,
                                 layout_cache=kv_chunk.layout_cache,
                             )
                         elif self.kv_args.main_kv_page_row:
@@ -4035,7 +4036,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         *,
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
-        layer_id: Optional[int] = None,
+        layer_ids: Optional[Tuple[int, ...]] = None,
         layout_cache: Optional[dict] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
     ):
@@ -4080,7 +4081,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 wait_event=wait_event,
                 indices_event=indices_event,
                 send_record=self.send_record(bootstrap_room),
-                layer_id=layer_id,
+                layer_ids=layer_ids,
                 layout_cache=layout_cache,
             )
         )

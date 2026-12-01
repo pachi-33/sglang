@@ -2663,7 +2663,7 @@ class CommonKVSender(BaseKVSender):
         kv_indices: npt.NDArray[np.int32],
         *,
         index_slice: slice,
-        layer_id: int,
+        layer_ids: Tuple[int, ...],
         num_kv_tokens: int,
         wait_event: object,
         indices_event: Optional[object] = None,
@@ -2679,7 +2679,7 @@ class CommonKVSender(BaseKVSender):
             num_kv_tokens=num_kv_tokens,
             wait_event=wait_event,
             indices_event=indices_event,
-            layer_id=layer_id,
+            layer_ids=layer_ids,
             layout_cache=layout_cache,
             trace_ctx=self.trace_ctx.copy_for_thread(),
         )
