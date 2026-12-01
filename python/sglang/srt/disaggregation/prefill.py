@@ -1811,7 +1811,8 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
             sender = req.disagg_kv_sender
             if not (
-                hasattr(sender.kv_mgr, "supports_layerwise_for_room")
+                hasattr(sender, "reserve_layerwise_slice")
+                and hasattr(sender.kv_mgr, "supports_layerwise_for_room")
                 and sender.kv_mgr.supports_layerwise_for_room(req.bootstrap_room)
             ):
                 continue
