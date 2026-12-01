@@ -24,6 +24,7 @@ import logging
 import time
 from array import array
 from collections import deque
+from contextlib import contextmanager
 from http import HTTPStatus
 from typing import TYPE_CHECKING, List, Optional
 
@@ -1790,6 +1791,86 @@ class SchedulerDisaggregationPrefillMixin:
             ev.record(self.forward_stream)
             req.disagg_kv_sender._early_send_wait_event = ev
         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
+
+    @contextmanager
+    def maybe_layerwise_kv_send(self: Scheduler, batch: ScheduleBatch):
+        if (
+            self.disaggregation_mode != DisaggregationMode.PREFILL
+            or not envs.SGLANG_DISAGG_LAYERWISE.get()
+            or batch.forward_mode.is_idle()
+            or not batch.forward_mode.is_extend()
+        ):
+            yield
+            return
+
+        page_size = self.token_to_kv_pool_allocator.page_size
+        kv_pool = self.token_to_kv_pool_allocator.get_kvcache()
+        entries = []
+        for req in batch.reqs:
+            if req.pending_bootstrap:
+                continue
+            sender = req.disagg_kv_sender
+            if not getattr(sender.kv_mgr, "supports_layerwise_send", False):
+                continue
+            cached_end = req.prefix_len - req.host_hit_length
+            if cached_end > req.start_send_idx:
+                self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
+            start_idx = req.start_send_idx
+            end_idx = min(req.extend_end, len(req.origin_input_ids))
+            if req is batch.chunked_req:
+                end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
+                end_idx -= end_idx % page_size
+            if end_idx <= start_idx:
+                continue
+            raw_kv_indices = self.req_to_token_pool.req_to_token[
+                req.kv.req_pool_idx, start_idx:end_idx
+            ]
+            kv_indices = (
+                self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                    raw_kv_indices
+                )
+            )
+            pages = kv_indices[::page_size] // page_size
+            host_pages = async_d2h(pages)
+            indices_event = self.device_module.Event()
+            indices_event.record(self.device_module.current_stream())
+            index_slice = sender.reserve_layerwise_slice(len(pages))
+            record_network_transfer(
+                kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator),
+                req,
+                peer=_send_peer(sender),
+                writes=False,
+                page_indices=pages,
+                page_size=page_size,
+            )
+            req.start_send_idx = end_idx
+            entries.append(
+                [sender, host_pages, index_slice, end_idx - start_idx, indices_event]
+            )
+
+        if not entries:
+            yield
+            return
+
+        def on_layer_written(layer_id: int) -> None:
+            ev = self.device_module.Event()
+            ev.record(self.device_module.current_stream())
+            for entry in entries:
+                entry[0].send_layer(
+                    entry[1],
+                    index_slice=entry[2],
+                    layer_id=layer_id,
+                    num_kv_tokens=entry[3],
+                    wait_event=ev,
+                    indices_event=entry[4],
+                )
+                entry[4] = None
+
+        kv_pool._layerwise_kv_hook = on_layer_written
+        try:
+            yield
+        finally:
+            kv_pool._layerwise_kv_hook = None
 
     def send_kv_chunk(
         self,

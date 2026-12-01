@@ -447,6 +447,8 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
                 ),
                 slot_indices=loc,
             )
+        if (hook := self._layerwise_kv_hook) is not None:
+            hook(layer_id)
 
     def set_kv_buffer_prefix_valid(
         self,

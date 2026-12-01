@@ -2650,6 +2650,38 @@ class CommonKVSender(BaseKVSender):
 
         return kv_indices, index_slice, is_last_chunk, False
 
+    def reserve_layerwise_slice(self, num_pages: int) -> slice:
+        index_slice = slice(self.curr_idx, self.curr_idx + num_pages)
+        self.curr_idx += num_pages
+        self._transfer_num_kv_indices += num_pages
+        if self._transfer_start_time is None and num_pages > 0:
+            self._transfer_start_time = time.perf_counter()
+        return index_slice
+
+    def send_layer(
+        self,
+        kv_indices: npt.NDArray[np.int32],
+        *,
+        index_slice: slice,
+        layer_id: int,
+        num_kv_tokens: int,
+        wait_event: object,
+        indices_event: Optional[object] = None,
+    ):
+        if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
+            return
+        self.kv_mgr.add_transfer_request(
+            self.bootstrap_room,
+            kv_indices,
+            index_slice,
+            is_last_chunk=False,
+            num_kv_tokens=num_kv_tokens,
+            wait_event=wait_event,
+            indices_event=indices_event,
+            layer_id=layer_id,
+            trace_ctx=self.trace_ctx.copy_for_thread(),
+        )
+
     def send(
         self,
         kv_indices: npt.NDArray[np.int32],

@@ -2011,6 +2011,7 @@ class KVCache(abc.ABC):
 
         # default state for optional layer-wise transfer control
         self.layer_transfer_counter = None
+        self._layerwise_kv_hook = None
 
         # for disagg with nvlink
         self.enable_custom_mem_pool, self.custom_mem_pool, _ = (
@@ -3006,6 +3007,33 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
 
     def set_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc_info,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
+        layer_id_override: Optional[int] = None,
+        dcp_kv_mask: Optional[torch.Tensor] = None,
+    ):
+        self._set_kv_buffer_body(
+            layer,
+            loc_info,
+            cache_k,
+            cache_v,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            layer_id_override=layer_id_override,
+            dcp_kv_mask=dcp_kv_mask,
+        )
+        if (hook := self._layerwise_kv_hook) is not None:
+            layer_id = (
+                layer_id_override if layer_id_override is not None else layer.layer_id
+            )
+            hook(layer_id)
+
+    def _set_kv_buffer_body(
         self,
         layer: RadixAttention,
         loc_info,

@@ -38,6 +38,8 @@ class TransferKVChunk:
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
+    # When set, transfer only this global layer's KV entries.
+    layer_id: Optional[int] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

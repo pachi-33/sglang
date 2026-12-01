@@ -1354,6 +1354,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         *,
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
+        layer_id: Optional[int] = None,
     ) -> int:
         """
         Generic KV cache transfer supporting both MHA and MLA architectures.
@@ -1412,6 +1413,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             force_flat=force_flat,
             src_layer_ids=src_layer_ids,
             dst_layer_ids=dst_layer_ids,
+            layer_id=layer_id,
         )
         if layers_params is None:
             return -1
@@ -1528,6 +1530,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         force_flat: bool,
         src_layer_ids: Optional[List[int]],
         dst_layer_ids: Optional[List[int]],
+        layer_id: Optional[int] = None,
     ) -> Optional[List[Tuple[int, int, int]]]:
         """(src entry, dst entry, item_len) to copy, or None on a layout error."""
         src_entries = list(range(num_src_entries))
@@ -1557,7 +1560,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 return [
                     (i, j, item_lens[i])
                     for i, j in pairs
-                    if not is_elided_entry(
+                    if (layer_id is None or src_layer_ids[i] == layer_id)
+                    and not is_elided_entry(
                         item_lens[i],
                         dst_item_lens,
                         j,
@@ -1572,13 +1576,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 _, mapped_dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
                     item_lens, dst_item_lens, state_type
                 )
+            layer_range = (
+                [layer_id - self.kv_args.prefill_start_layer]
+                if layer_id is not None
+                else range(layers_current_pp_stage)
+            )
             return [
-                (src_layers[layer_id], dst_layers[layer_id], item_lens[layer_id])
-                for layer_id in range(layers_current_pp_stage)
+                (src_layers[lid], dst_layers[lid], item_lens[lid])
+                for lid in layer_range
                 if not is_elided_entry(
-                    item_lens[layer_id],
+                    item_lens[lid],
                     mapped_dst_lens,
-                    layer_id,
+                    lid,
                     allow_dst_elision=state_type == StateType.DSA,
                 )
             ]
@@ -1592,16 +1601,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 f"layers_current_pp_stage={layers_current_pp_stage}, len(dst_k_ptrs)={len(dst_k)}"
             )
             return None
+        layer_range = (
+            [layer_id - self.kv_args.prefill_start_layer]
+            if layer_id is not None
+            else range(layers_current_pp_stage)
+        )
         return [
-            (src_k[layer_id], dst_k[layer_id], item_lens[layer_id])
-            for layer_id in range(layers_current_pp_stage)
+            (src_k[lid], dst_k[lid], item_lens[lid])
+            for lid in layer_range
         ] + [
             (
-                src_v[layer_id],
-                dst_v[layer_id],
-                item_lens[layers_current_pp_stage + layer_id],
+                src_v[lid],
+                dst_v[lid],
+                item_lens[layers_current_pp_stage + lid],
             )
-            for layer_id in range(layers_current_pp_stage)
+            for lid in layer_range
         ]
 
     def _validate_envelope_kv_layout(
@@ -1681,6 +1695,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_item_len: Optional[int] = None,
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
+        layer_id: Optional[int] = None,
     ):
         self._validate_envelope_kv_layout(
             dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
@@ -1726,6 +1741,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_device_entries=dst_device_entries,
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[mooncake_session_id].keys.kv,
+            layer_id=layer_id,
         )
 
     def _dsa_index_k_dcp_copies(
@@ -3561,6 +3577,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
                                 dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
+                                layer_id=kv_chunk.layer_id,
                             )
                         elif self.kv_args.main_kv_page_row:
                             ret = self.send_kvcache_page_row_slice(
@@ -3995,6 +4012,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         t = self._start_heartbeat_checker_thread()
         self._worker_threads.append(t)
 
+    @property
+    def supports_layerwise_send(self) -> bool:
+        return (
+            not self.enable_staging
+            and not get_memory().enable_unified_memory
+            and self.kv_shard_size <= 1
+        )
+
     def add_transfer_request(
         self,
         bootstrap_room: int,
@@ -4007,6 +4032,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         *,
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
+        layer_id: Optional[int] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
@@ -4050,6 +4076,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 wait_event=wait_event,
                 indices_event=indices_event,
                 send_record=self.send_record(bootstrap_room),
+                layer_id=layer_id,
             )
         )
         self.note_send_enqueued(bootstrap_room)
