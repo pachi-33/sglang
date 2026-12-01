@@ -2667,6 +2667,7 @@ class CommonKVSender(BaseKVSender):
         num_kv_tokens: int,
         wait_event: object,
         indices_event: Optional[object] = None,
+        layout_cache: Optional[dict] = None,
     ):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
@@ -2679,6 +2680,7 @@ class CommonKVSender(BaseKVSender):
             wait_event=wait_event,
             indices_event=indices_event,
             layer_id=layer_id,
+            layout_cache=layout_cache,
             trace_ctx=self.trace_ctx.copy_for_thread(),
         )
 

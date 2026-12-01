@@ -1355,6 +1355,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
         layer_id: Optional[int] = None,
+        layout_cache: Optional[dict] = None,
     ) -> int:
         """
         Generic KV cache transfer supporting both MHA and MLA architectures.
@@ -1369,16 +1370,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         # Host and device buffers may use different destination page spaces.
         # Build both transfer plans once, then select per destination buffer.
-        prefill_kv_blocks, dst_kv_blocks = group_concurrent_contiguous(
-            prefill_data_indices, dst_data_indices
-        )
-        device_prefill_kv_blocks = device_dst_kv_blocks = None
-        if dst_device_data_indices is not None:
-            device_prefill_kv_blocks, device_dst_kv_blocks = (
-                group_concurrent_contiguous(
-                    prefill_data_indices, dst_device_data_indices
-                )
+        if layout_cache is not None and mooncake_session_id in layout_cache:
+            kv_units, device_kv_units = layout_cache[mooncake_session_id]
+        else:
+            prefill_kv_blocks, dst_kv_blocks = group_concurrent_contiguous(
+                prefill_data_indices, dst_data_indices
             )
+            kv_units = group_units(prefill_kv_blocks, dst_kv_blocks)
+            device_kv_units = None
+            if dst_device_data_indices is not None:
+                device_kv_units = group_units(
+                    *group_concurrent_contiguous(
+                        prefill_data_indices, dst_device_data_indices
+                    )
+                )
+            if layout_cache is not None:
+                layout_cache[mooncake_session_id] = (kv_units, device_kv_units)
 
         # Skipped once registration has cleared this peer's layout.
         if (
@@ -1417,13 +1424,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         if layers_params is None:
             return -1
-
-        kv_units = group_units(prefill_kv_blocks, dst_kv_blocks)
-        device_kv_units = (
-            group_units(device_prefill_kv_blocks, device_dst_kv_blocks)
-            if device_prefill_kv_blocks is not None
-            else None
-        )
 
         def layer_copy(src_entry: int, dst_entry: int, item_len: int, units) -> Copy:
             return Copy(
@@ -1696,6 +1696,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
         layer_id: Optional[int] = None,
+        layout_cache: Optional[dict] = None,
     ):
         self._validate_envelope_kv_layout(
             dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
@@ -1742,6 +1743,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[mooncake_session_id].keys.kv,
             layer_id=layer_id,
+            layout_cache=layout_cache,
         )
 
     def _dsa_index_k_dcp_copies(
@@ -3578,6 +3580,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
                                 layer_id=kv_chunk.layer_id,
+                                layout_cache=kv_chunk.layout_cache,
                             )
                         elif self.kv_args.main_kv_page_row:
                             ret = self.send_kvcache_page_row_slice(
@@ -4033,6 +4036,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         layer_id: Optional[int] = None,
+        layout_cache: Optional[dict] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
@@ -4077,6 +4081,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 indices_event=indices_event,
                 send_record=self.send_record(bootstrap_room),
                 layer_id=layer_id,
+                layout_cache=layout_cache,
             )
         )
         self.note_send_enqueued(bootstrap_room)

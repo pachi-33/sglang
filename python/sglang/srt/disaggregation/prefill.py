@@ -1845,7 +1845,7 @@ class SchedulerDisaggregationPrefillMixin:
             )
             req.start_send_idx = end_idx
             entries.append(
-                [sender, host_pages, index_slice, end_idx - start_idx, indices_event]
+                [sender, host_pages, index_slice, end_idx - start_idx, indices_event, {}]
             )
 
         if not entries:
@@ -1863,6 +1863,7 @@ class SchedulerDisaggregationPrefillMixin:
                     num_kv_tokens=entry[3],
                     wait_event=ev,
                     indices_event=entry[4],
+                    layout_cache=entry[5],
                 )
                 entry[4] = None
 

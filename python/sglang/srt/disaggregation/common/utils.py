@@ -40,6 +40,8 @@ class TransferKVChunk:
     send_record: Optional[object] = None
     # When set, transfer only this global layer's KV entries.
     layer_id: Optional[int] = None
+    # Shared per-chunk cache of (kv_units, device_kv_units) across layers.
+    layout_cache: Optional[dict] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:
