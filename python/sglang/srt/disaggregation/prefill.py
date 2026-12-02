@@ -1857,6 +1857,14 @@ class SchedulerDisaggregationPrefillMixin:
             return
 
         group_size = max(1, envs.SGLANG_DISAGG_LAYERWISE_GROUP_SIZE.get())
+        if not getattr(self, "_layerwise_kv_logged", False):
+            self._layerwise_kv_logged = True
+            logger.info(
+                "Layerwise PD KV send active (group_size=%d, pp_rank=%d, kv_pool=%s)",
+                group_size,
+                get_parallel().pp_rank,
+                type(kv_pool).__name__,
+            )
         pending_layers: List[int] = []
 
         def flush_layers() -> None:
