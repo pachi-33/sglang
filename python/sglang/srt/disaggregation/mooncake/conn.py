@@ -47,6 +47,7 @@ from sglang.srt.disaggregation.common.utils import (
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
     group_concurrent_contiguous,
+    kv_trace_range,
     pack_int_lists,
     run_on_device,
     unpack_int_lists,
@@ -3398,7 +3399,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         kv_chunk.room in self.request_status
                         and self.check_status(kv_chunk.room) != KVPoll.Failed
                     ):
-                        with torch.profiler.record_function(
+                        with kv_trace_range(
                             f"disagg_kv_wait_event_{kv_chunk.layer_ids}"
                         ):
                             kv_chunk.wait_event.synchronize()
@@ -3577,7 +3578,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 if kv_chunk.layer_ids is not None
                                 else "disagg_kv_send_all"
                             )
-                            with torch.profiler.record_function(send_span):
+                            with kv_trace_range(send_span):
                                 ret = self.send_kvcache(
                                     req.mooncake_session_id,
                                     kv_chunk.prefill_kv_indices,
@@ -3720,7 +3721,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                             # Only the last chunk we need to send the aux data;
                             # a non-peer sends KV pages only.
-                            with torch.profiler.record_function("disagg_kv_send_aux"):
+                            with kv_trace_range("disagg_kv_send_aux"):
                                 ret = (
                                     self.send_aux(
                                         req,

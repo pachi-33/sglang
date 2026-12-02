@@ -40,6 +40,7 @@ from sglang.srt.disaggregation.checksum import (
     state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.utils import kv_trace_range
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -1870,7 +1871,7 @@ class SchedulerDisaggregationPrefillMixin:
         def flush_layers() -> None:
             batch_layers = tuple(pending_layers)
             pending_layers.clear()
-            with torch.profiler.record_function(
+            with kv_trace_range(
                 f"disagg_layerwise_kv_enqueue_{batch_layers}"
             ):
                 ev = self.device_module.Event()
@@ -2218,7 +2219,7 @@ class SchedulerDisaggregationPrefillMixin:
                 state_types=state_types if segment_is_last else (),
                 state_indices=ledger_state_indices if segment_is_last else None,
             )
-            with torch.profiler.record_function(
+            with kv_trace_range(
                 f"disagg_kv_enqueue_pages={len(page_indices)}_last={segment_is_last}"
             ):
                 if indices_event is not None:

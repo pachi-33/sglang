@@ -3,10 +3,33 @@ import dataclasses
 import struct
 import threading
 from collections import deque
+from contextlib import contextmanager
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
+import torch
+
+try:
+    import torch_npu
+
+    _mstx = getattr(torch_npu.npu, "mstx", None)
+except ImportError:
+    _mstx = None
+
+
+@contextmanager
+def kv_trace_range(name: str):
+    if _mstx is not None:
+        range_id = _mstx.range_start(name)
+        try:
+            with torch.profiler.record_function(name):
+                yield
+        finally:
+            _mstx.range_end(range_id)
+    else:
+        with torch.profiler.record_function(name):
+            yield
 
 from sglang.srt.observability.trace import (
     TraceNullContext,
