@@ -1860,21 +1860,24 @@ class SchedulerDisaggregationPrefillMixin:
         pending_layers: List[int] = []
 
         def flush_layers() -> None:
-            ev = self.device_module.Event()
-            ev.record(self.device_module.current_stream())
             batch_layers = tuple(pending_layers)
             pending_layers.clear()
-            for entry in entries:
-                entry[0].send_layer(
-                    entry[1],
-                    index_slice=entry[2],
-                    layer_ids=batch_layers,
-                    num_kv_tokens=entry[3],
-                    wait_event=ev,
-                    indices_event=entry[4],
-                    layout_cache=entry[5],
-                )
-                entry[4] = None
+            with torch.profiler.record_function(
+                f"disagg_layerwise_kv_enqueue_{batch_layers}"
+            ):
+                ev = self.device_module.Event()
+                ev.record(self.device_module.current_stream())
+                for entry in entries:
+                    entry[0].send_layer(
+                        entry[1],
+                        index_slice=entry[2],
+                        layer_ids=batch_layers,
+                        num_kv_tokens=entry[3],
+                        wait_event=ev,
+                        indices_event=entry[4],
+                        layout_cache=entry[5],
+                    )
+                    entry[4] = None
 
         def on_layer_written(layer_id: int) -> None:
             pending_layers.append(layer_id)
@@ -2207,19 +2210,22 @@ class SchedulerDisaggregationPrefillMixin:
                 state_types=state_types if segment_is_last else (),
                 state_indices=ledger_state_indices if segment_is_last else None,
             )
-            if indices_event is not None:
-                sender.send(
-                    page_indices,
-                    send_state_indices,
-                    num_kv_tokens=seg_end - seg_start,
-                    indices_event=indices_event,
-                )
-            else:
-                sender.send(
-                    page_indices,
-                    send_state_indices,
-                    num_kv_tokens=seg_end - seg_start,
-                )
+            with torch.profiler.record_function(
+                f"disagg_kv_enqueue_pages={len(page_indices)}_last={segment_is_last}"
+            ):
+                if indices_event is not None:
+                    sender.send(
+                        page_indices,
+                        send_state_indices,
+                        num_kv_tokens=seg_end - seg_start,
+                        indices_event=indices_event,
+                    )
+                else:
+                    sender.send(
+                        page_indices,
+                        send_state_indices,
+                        num_kv_tokens=seg_end - seg_start,
+                    )
         req.start_send_idx = end_idx
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:

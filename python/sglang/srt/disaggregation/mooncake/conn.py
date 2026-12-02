@@ -3398,7 +3398,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         kv_chunk.room in self.request_status
                         and self.check_status(kv_chunk.room) != KVPoll.Failed
                     ):
-                        kv_chunk.wait_event.synchronize()
+                        with torch.profiler.record_function(
+                            f"disagg_kv_wait_event_{kv_chunk.layer_ids}"
+                        ):
+                            kv_chunk.wait_event.synchronize()
                     kv_chunk.wait_event = None
                 if kv_chunk.indices_event is not None:
                     kv_chunk.indices_event.synchronize()
@@ -3569,20 +3572,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or self.attn_tp_size
                             == target_rank_registration_info.dst_attn_tp_size
                         ):
-                            ret = self.send_kvcache(
-                                req.mooncake_session_id,
-                                kv_chunk.prefill_kv_indices,
-                                target_rank_registration_info.dst_kv_ptrs,
-                                chunked_dst_kv_indice,
-                                executor,
-                                dst_layer_ids=target_rank_registration_info.dst_kv_layer_ids,
-                                dst_device_kv_indices=chunked_dst_device_kv_indice,
-                                dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
-                                dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
-                                dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
-                                layer_ids=kv_chunk.layer_ids,
-                                layout_cache=kv_chunk.layout_cache,
+                            send_span = (
+                                f"disagg_kv_send_layers={kv_chunk.layer_ids}"
+                                if kv_chunk.layer_ids is not None
+                                else "disagg_kv_send_all"
                             )
+                            with torch.profiler.record_function(send_span):
+                                ret = self.send_kvcache(
+                                    req.mooncake_session_id,
+                                    kv_chunk.prefill_kv_indices,
+                                    target_rank_registration_info.dst_kv_ptrs,
+                                    chunked_dst_kv_indice,
+                                    executor,
+                                    dst_layer_ids=target_rank_registration_info.dst_kv_layer_ids,
+                                    dst_device_kv_indices=chunked_dst_device_kv_indice,
+                                    dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
+                                    dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                                    dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
+                                    layer_ids=kv_chunk.layer_ids,
+                                    layout_cache=kv_chunk.layout_cache,
+                                )
                         elif self.kv_args.main_kv_page_row:
                             ret = self.send_kvcache_page_row_slice(
                                 mooncake_session_id=req.mooncake_session_id,
@@ -3711,16 +3720,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                             # Only the last chunk we need to send the aux data;
                             # a non-peer sends KV pages only.
-                            ret = (
-                                self.send_aux(
-                                    req,
-                                    kv_chunk.prefill_aux_index,
-                                    target_rank_registration_info.dst_aux_ptrs,
-                                    target_rank_registration_info.dst_aux_item_lens,
+                            with torch.profiler.record_function("disagg_kv_send_aux"):
+                                ret = (
+                                    self.send_aux(
+                                        req,
+                                        kv_chunk.prefill_aux_index,
+                                        target_rank_registration_info.dst_aux_ptrs,
+                                        target_rank_registration_info.dst_aux_item_lens,
+                                    )
+                                    if is_request_peer
+                                    else 0
                                 )
-                                if is_request_peer
-                                else 0
-                            )
                             if ret != 0:
                                 with self.session_lock:
                                     self.session_failures[req.mooncake_session_id] += 1
