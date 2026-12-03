@@ -4038,19 +4038,47 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     @property
     def supports_layerwise_send(self) -> bool:
-        return (
-            not self.enable_staging
-            and not get_memory().enable_unified_memory
-            and self.kv_shard_size <= 1
-        )
+        if (
+            self.enable_staging
+            or get_memory().enable_unified_memory
+            or self.kv_shard_size > 1
+            or getattr(self.kv_args, "num_draft_entries", 0) > 0
+        ):
+            return False
+        mla_ratios = getattr(self.kv_args, "mla_compression_ratios", None)
+        kv_layer_ids = getattr(self.kv_args, "kv_layer_ids", None)
+        if mla_ratios and not (
+            kv_layer_ids and len(kv_layer_ids) == len(self.kv_args.kv_item_lens)
+        ):
+            start = self.kv_args.prefill_start_layer
+            end = self.kv_args.prefill_end_layer
+            if end is None:
+                return False
+            c4_count = sum(1 for lid in range(start, end) if mla_ratios[lid] == 4)
+            non_zero_ratios = {
+                mla_ratios[lid] for lid in range(start, end) if mla_ratios[lid] != 0
+            }
+            if (
+                c4_count == 0
+                or non_zero_ratios != {4}
+                or len(self.kv_args.kv_item_lens) % c4_count != 0
+            ):
+                return False
+        return True
 
     def supports_layerwise_for_room(self, bootstrap_room: int) -> bool:
         if not self.supports_layerwise_send:
             return False
         for peer, info in self.transfer_infos.get(bootstrap_room, {}).items():
-            if (
-                not info.is_dummy
-                and self.decode_kv_args_table[peer].requires_dcp_relayout
+            if info.is_dummy:
+                continue
+            reg = self.decode_kv_args_table[peer]
+            if reg.requires_dcp_relayout:
+                return False
+            if not (
+                self.is_mla_backend
+                or self.is_hybrid_mla_backend
+                or self.attn_tp_size == reg.dst_attn_tp_size
             ):
                 return False
         return True

@@ -1800,6 +1800,7 @@ class SchedulerDisaggregationPrefillMixin:
             or not envs.SGLANG_DISAGG_LAYERWISE.get()
             or batch.forward_mode.is_idle()
             or not batch.forward_mode.is_extend()
+            or is_cp_sharded_padded()
         ):
             yield
             return
@@ -1821,8 +1822,11 @@ class SchedulerDisaggregationPrefillMixin:
             if cached_end > req.start_send_idx:
                 self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
             start_idx = req.start_send_idx
+            if start_idx % page_size != 0:
+                continue
             end_idx = min(req.extend_end, len(req.origin_input_ids))
             if req is batch.chunked_req:
+                end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
                 end_idx -= end_idx % page_size
             if end_idx <= start_idx:
                 continue

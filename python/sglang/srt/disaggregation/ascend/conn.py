@@ -248,12 +248,19 @@ class AscendKVManager(MooncakeKVManager):
     ) -> List[Tuple[int, int, int]]:
         start = self.kv_args.prefill_start_layer
         layer_set = set(layer_ids)
+        kv_layer_ids = getattr(self.kv_args, "kv_layer_ids", None)
+        if kv_layer_ids and len(kv_layer_ids) == len(layers_params):
+            return [
+                layers_params[i]
+                for i, lid in enumerate(kv_layer_ids)
+                if lid in layer_set
+            ]
         mla_ratios = getattr(self.kv_args, "mla_compression_ratios", None)
         if mla_ratios:
             end = self.kv_args.prefill_end_layer
             c4_layers = [lid for lid in range(start, end) if mla_ratios[lid] == 4]
             c4_count = len(c4_layers)
-            if c4_count == 0:
+            if c4_count == 0 or len(layers_params) % c4_count != 0:
                 return []
             local_idxs = [i for i, lid in enumerate(c4_layers) if lid in layer_set]
             num_groups = len(layers_params) // c4_count
