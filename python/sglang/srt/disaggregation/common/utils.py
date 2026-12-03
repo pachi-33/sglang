@@ -1,7 +1,10 @@
 import ctypes
 import dataclasses
+import json
+import os
 import struct
 import threading
+import time
 from collections import deque
 from contextlib import contextmanager
 from typing import List, Optional, Tuple, Union
@@ -17,9 +20,42 @@ try:
 except ImportError:
     _mstx = None
 
+_kv_trace_lock = threading.Lock()
+_kv_trace_files = {}
+
+
+def _write_kv_trace_event(name: str, start_ns: int, end_ns: int) -> None:
+    trace_dir = os.environ.get("SGLANG_DISAGG_KV_TRACE_DIR")
+    if not trace_dir:
+        return
+    pid = os.getpid()
+    tid = threading.get_native_id()
+    line = (
+        json.dumps(
+            {
+                "name": name,
+                "pid": pid,
+                "tid": tid,
+                "start_ns": start_ns,
+                "end_ns": end_ns,
+            },
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
+    with _kv_trace_lock:
+        fh = _kv_trace_files.get(pid)
+        if fh is None:
+            os.makedirs(trace_dir, exist_ok=True)
+            fh = open(os.path.join(trace_dir, f"kv-worker-pid-{pid}.jsonl"), "a", buffering=1)
+            _kv_trace_files[pid] = fh
+        fh.write(line)
+
 
 @contextmanager
 def kv_trace_range(name: str):
+    record_wall = bool(os.environ.get("SGLANG_DISAGG_KV_TRACE_DIR"))
+    t0 = time.time_ns() if record_wall else 0
     if _mstx is not None:
         range_id = _mstx.range_start(name)
         try:
@@ -27,9 +63,15 @@ def kv_trace_range(name: str):
                 yield
         finally:
             _mstx.range_end(range_id)
+            if record_wall:
+                _write_kv_trace_event(name, t0, time.time_ns())
     else:
-        with torch.profiler.record_function(name):
-            yield
+        try:
+            with torch.profiler.record_function(name):
+                yield
+        finally:
+            if record_wall:
+                _write_kv_trace_event(name, t0, time.time_ns())
 
 from sglang.srt.observability.trace import (
     TraceNullContext,
