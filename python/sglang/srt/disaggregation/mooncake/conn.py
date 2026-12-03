@@ -47,6 +47,7 @@ from sglang.srt.disaggregation.common.utils import (
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
     group_concurrent_contiguous,
+    kv_trace_active,
     kv_trace_range,
     pack_int_lists,
     run_on_device,
@@ -3573,11 +3574,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or self.attn_tp_size
                             == target_rank_registration_info.dst_attn_tp_size
                         ):
-                            send_span = (
-                                f"disagg_kv_send_layers={kv_chunk.layer_ids}"
-                                if kv_chunk.layer_ids is not None
-                                else "disagg_kv_send_all"
-                            )
+                            if kv_trace_active():
+                                send_bytes = self._estimate_kv_send_bytes(
+                                    len(kv_chunk.prefill_kv_indices),
+                                    kv_chunk.layer_ids,
+                                )
+                                send_mb = send_bytes / (1024 * 1024)
+                                send_span = (
+                                    f"disagg_kv_send_layers={kv_chunk.layer_ids}_mb={send_mb:.2f}_bytes={send_bytes}"
+                                    if kv_chunk.layer_ids is not None
+                                    else f"disagg_kv_send_all_mb={send_mb:.2f}_bytes={send_bytes}"
+                                )
+                            else:
+                                send_span = None
                             with kv_trace_range(send_span):
                                 ret = self.send_kvcache(
                                     req.mooncake_session_id,

@@ -52,8 +52,19 @@ def _write_kv_trace_event(name: str, start_ns: int, end_ns: int) -> None:
         fh.write(line)
 
 
+def kv_trace_active() -> bool:
+    return (
+        _mstx is not None
+        or bool(os.environ.get("SGLANG_DISAGG_KV_TRACE_DIR"))
+        or torch.autograd._profiler_enabled()
+    )
+
+
 @contextmanager
-def kv_trace_range(name: str):
+def kv_trace_range(name: Optional[str]):
+    if name is None:
+        yield
+        return
     record_wall = bool(os.environ.get("SGLANG_DISAGG_KV_TRACE_DIR"))
     t0 = time.time_ns() if record_wall else 0
     if _mstx is not None:

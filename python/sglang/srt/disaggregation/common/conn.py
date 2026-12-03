@@ -443,6 +443,23 @@ class CommonKVManager(BaseKVManager):
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
         self.kv_item_lens_sum = sum(args.kv_item_lens)
+        self._kv_layer_item_bytes: dict[int, int] = {}
+        start_layer = getattr(args, "prefill_start_layer", 0) or 0
+        kv_layer_ids = getattr(args, "kv_layer_ids", None)
+        if kv_layer_ids and len(kv_layer_ids) == len(args.kv_item_lens):
+            for lid, item_len in zip(kv_layer_ids, args.kv_item_lens):
+                self._kv_layer_item_bytes[lid] = (
+                    self._kv_layer_item_bytes.get(lid, 0) + item_len
+                )
+        elif is_mla_backend:
+            for i, item_len in enumerate(args.kv_item_lens):
+                self._kv_layer_item_bytes[start_layer + i] = item_len
+        else:
+            n_local = len(args.kv_item_lens) // 2
+            for i in range(n_local):
+                self._kv_layer_item_bytes[start_layer + i] = (
+                    args.kv_item_lens[i] + args.kv_item_lens[n_local + i]
+                )
         self.state_item_lens_sum = sum(x for comp in args.state_item_lens for x in comp)
         self.is_mla_backend = is_mla_backend
         # Per-sender fan-out of a KV copy onto N decode destinations
@@ -1112,6 +1129,14 @@ class CommonKVManager(BaseKVManager):
         for endpoint, port in targets:
             na = NetworkAddress(endpoint, port)
             self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+
+    def _estimate_kv_send_bytes(
+        self, num_indices: int, layer_ids: Optional[Tuple[int, ...]]
+    ) -> int:
+        if layer_ids is None:
+            return num_indices * self.kv_item_lens_sum
+        per_page = sum(self._kv_layer_item_bytes.get(lid, 0) for lid in layer_ids)
+        return num_indices * per_page
 
     def handle_chunk_ready(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != b"CHUNK_READY":
