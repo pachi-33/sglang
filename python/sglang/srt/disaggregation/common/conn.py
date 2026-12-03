@@ -445,15 +445,37 @@ class CommonKVManager(BaseKVManager):
         self.kv_item_lens_sum = sum(args.kv_item_lens)
         self._kv_layer_item_bytes: dict[int, int] = {}
         start_layer = getattr(args, "prefill_start_layer", 0) or 0
+        end_layer = getattr(args, "prefill_end_layer", None)
         kv_layer_ids = getattr(args, "kv_layer_ids", None)
+        mla_ratios = getattr(args, "mla_compression_ratios", None)
         if kv_layer_ids and len(kv_layer_ids) == len(args.kv_item_lens):
             for lid, item_len in zip(kv_layer_ids, args.kv_item_lens):
                 self._kv_layer_item_bytes[lid] = (
                     self._kv_layer_item_bytes.get(lid, 0) + item_len
                 )
+        elif mla_ratios and end_layer is not None:
+            c4_layers = [
+                lid for lid in range(start_layer, end_layer) if mla_ratios[lid] == 4
+            ]
+            c4_count = len(c4_layers)
+            if c4_count > 0:
+                num_groups = len(args.kv_item_lens) // c4_count
+                for g in range(num_groups):
+                    for i, lid in enumerate(c4_layers):
+                        self._kv_layer_item_bytes[lid] = (
+                            self._kv_layer_item_bytes.get(lid, 0)
+                            + args.kv_item_lens[g * c4_count + i]
+                        )
         elif is_mla_backend:
-            for i, item_len in enumerate(args.kv_item_lens):
-                self._kv_layer_item_bytes[start_layer + i] = item_len
+            num_groups = getattr(args, "kv_buf_groups", 1) or 1
+            src_layers = len(args.kv_item_lens) // num_groups
+            for g in range(num_groups):
+                for i in range(src_layers):
+                    lid = start_layer + i
+                    self._kv_layer_item_bytes[lid] = (
+                        self._kv_layer_item_bytes.get(lid, 0)
+                        + args.kv_item_lens[g * src_layers + i]
+                    )
         else:
             n_local = len(args.kv_item_lens) // 2
             for i in range(n_local):
