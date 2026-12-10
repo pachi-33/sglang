@@ -1,0 +1,208 @@
+{
+  "profiler": "torch_npu CPU + NPU Level 1",
+  "viewer": "Perfetto UI v59.2-66737606c",
+  "hardware": "Ascend A3 / Ascend910_9362, TP2 / attention DP2",
+  "workload": "Native Qwen3.5-35B-A3B W8A8, 4 concurrent 256/256 requests",
+  "selection": "rank 0, third capture, replay 2 to 3; identical output token IDs in both captures. Matched-output pair closest to the pooled median gaps.",
+  "method": "Each screenshot was captured in the official Perfetto web UI after opening the complete ASCEND_PROFILER_OUTPUT/trace_view.json file. The compressed downloads decompress to the same SHA-256 as the original file on A3. The pinned tracks select original slice records. No screenshot compositing or image edits.",
+  "captures": {
+    "main": {
+      "sha256_uncompressed": "767fabebd079f1f7249bdf860a69dcfef949be2f0362e562d47f5e06cd0530ec",
+      "source_bytes": 37028150,
+      "compressed_file": "main-rank0-trace_view.json.gz",
+      "screenshots": {
+        "fence": {
+          "file": "perfetto-main-rank0.png",
+          "sha256_png": "e9bff3ddbe4ec671abfce319d87de945b8ce9a4706251fc67824bf7cbd016d6e",
+          "selected_event": "AscendCL@aclrtSynchronizeEvent",
+          "ts_ns": "1796918685144646400",
+          "dur_ns": "6989240",
+          "visible_start_ns": "1796918685142569000",
+          "visible_end_ns": "1796918685156369000",
+          "pinned_tracks": [
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name IN ('FIA::host_fence','FIA::submit_replay','FIA::join_submit')",
+                "Scheduler · graph rebind"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name = 'AscendCL@aclrtSynchronizeEvent' AND ts BETWEEN 1796918685144641530 AND 1796918685144651530",
+                "CANN · previous replay fence"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name IN ('softcap_inplace_logits_kernel','aclnnEmbedding_GatherV2AiCore_GatherV2')",
+                "NPU · logits / embedding"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name = 'Free'",
+                "CANN · Free"
+              ]
+            }
+          ]
+        },
+        "gap": {
+          "file": "perfetto-main-gap.png",
+          "sha256_png": "a9c973cf65fee8ce275895862c66d5035b0f78ff6660be92d2a4bd1cce294a87",
+          "selected_event": "Free",
+          "ts_ns": "1796918685151764224",
+          "dur_ns": "2154643",
+          "visible_start_ns": "1796918685151119000",
+          "visible_end_ns": "1796918685154519000",
+          "pinned_tracks": [
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name='softcap_inplace_logits_kernel'",
+                "NPU · last logits kernel"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name='aclnnEmbedding_GatherV2AiCore_GatherV2'",
+                "NPU · next embedding kernel"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name='Free'",
+                "CANN · Free"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name='Computing'",
+                "CANN · Computing"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name='Communication'",
+                "CANN · Communication"
+              ]
+            }
+          ]
+        }
+      },
+      "cann_free_in_intergraph_window_ms_perfetto_sql": 2.215907,
+      "perfetto_import_notes": [
+        {
+          "type": "slice_spill_overlapping_complete_event",
+          "count": 18039
+        }
+      ]
+    },
+    "pr": {
+      "sha256_uncompressed": "2ebbef59b489066c5236f7184e5660de6a1f8a5f05fbca6f90725f9c7c587501",
+      "source_bytes": 37014465,
+      "compressed_file": "pr-rank0-trace_view.json.gz",
+      "screenshots": {
+        "fence": {
+          "file": "perfetto-pr-rank0.png",
+          "sha256_png": "886d441b94a2c1f25ff70d6113d841e7312bc5ef7a519a7299ffefafed976b20",
+          "selected_event": "AscendCL@aclrtStreamWaitEvent",
+          "ts_ns": "1796918847012891648",
+          "dur_ns": "6690",
+          "visible_start_ns": "1796918847011464800",
+          "visible_end_ns": "1796918847025264800",
+          "pinned_tracks": [
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name IN ('FIA::host_fence','FIA::submit_replay','FIA::join_submit')",
+                "Scheduler · graph rebind"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name = 'AscendCL@aclrtStreamWaitEvent' AND ts BETWEEN 1796918847012886800 AND 1796918847012896800",
+                "CANN · previous replay fence"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name IN ('softcap_inplace_logits_kernel','aclnnEmbedding_GatherV2AiCore_GatherV2')",
+                "NPU · logits / embedding"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name = 'Free'",
+                "CANN · Free"
+              ]
+            }
+          ]
+        },
+        "gap": {
+          "file": "perfetto-pr-gap.png",
+          "sha256_png": "91a952bcfbc0b0925e5f70228dfd19b247f52da36296f8c0121961cf913159ab",
+          "selected_event": "Free",
+          "ts_ns": "1796918847020464384",
+          "dur_ns": "48541",
+          "visible_start_ns": "1796918847020014800",
+          "visible_end_ns": "1796918847023414800",
+          "pinned_tracks": [
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name='softcap_inplace_logits_kernel'",
+                "NPU · last logits kernel"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name='aclnnEmbedding_GatherV2AiCore_GatherV2'",
+                "NPU · next embedding kernel"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name='Free'",
+                "CANN · Free"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name='Computing'",
+                "CANN · Computing"
+              ]
+            },
+            {
+              "id": "dev.perfetto.AddDebugSliceTrack",
+              "args": [
+                "SELECT ts, dur, name FROM slice WHERE name='Communication'",
+                "CANN · Communication"
+              ]
+            }
+          ]
+        }
+      },
+      "cann_free_in_intergraph_window_ms_perfetto_sql": 0.063628,
+      "perfetto_import_notes": [
+        {
+          "type": "slice_spill_overlapping_complete_event",
+          "count": 18100
+        }
+      ]
+    }
+  }
+}
