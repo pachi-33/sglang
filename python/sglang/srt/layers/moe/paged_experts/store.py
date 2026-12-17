@@ -169,6 +169,13 @@ class HostExpertStore:
         if device_planned:
             self.bind_device_gather(layer)
 
+    def decide_and_gather(self, residency, topk, weights, run_ids, run_w):
+        """Plan one device wave and load it. Backends may fuse descriptor preparation."""
+        from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
+
+        paged_experts_decide(*residency.decide_args(topk, weights, run_ids, run_w))
+        self.gather(src=residency.src, dst=residency.dst, count=residency.count)
+
     def gather(
         self,
         src: torch.Tensor,
