@@ -1983,6 +1983,7 @@ class SchedulerDisaggregationPrefillMixin:
         parallel = get_parallel()
         # The polls are reduced across ranks in this order.
         transfer_queue = list(self.disagg_prefill_transfer_queue)
+        completion = None
         if parallel.pp_size > 1:
             # Parked requests resolve on the bootstrap consensus poll instead
             # (move_bootstrapped_and_resolve_parked_pp): none has started
@@ -2007,6 +2008,18 @@ class SchedulerDisaggregationPrefillMixin:
                 self.pp_transfer_poll_send_window,
                 P2PTag.DISAGG_TRANSFER_PP_SYNC,
             )
+            # Use the PP decision, before local sender side effects or release.
+            # Standalone prefill schedulers may not include the PP mixin.
+            completion = getattr(self, "_pp_prefill_completion_event", None)
+            if completion is not None:
+                completion(
+                    "release_ready",
+                    (
+                        req
+                        for req, poll in zip(transfer_queue, polls)
+                        if poll in (KVPoll.Success, KVPoll.Failed)
+                    ),
+                )
             if parallel.pp_rank > 0:
                 for sender, poll in zip(senders, polls):
                     if poll in (KVPoll.Success, KVPoll.Failed):
@@ -2141,6 +2154,8 @@ class SchedulerDisaggregationPrefillMixin:
             )
             self._release_mm_inputs(req)
 
+        if completion is not None and done_reqs:
+            completion("response_enqueued", done_reqs)
         return done_reqs
 
     def _release_transferred_req(self: Scheduler, req: Req) -> None:

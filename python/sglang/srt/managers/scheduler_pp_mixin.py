@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed
@@ -470,6 +470,12 @@ class SchedulerPPMixin:
             stats["deferred"],
         )
 
+    def _pp_prefill_completion_event(
+        self: Scheduler, event: str, reqs: Iterable[Req]
+    ) -> None:
+        """Optional Host trace hook. Consume requests synchronously only when tracing."""
+        pass
+
     @DynamicGradMode()
     def event_loop_pp_disagg_prefill(self: Scheduler):
         """
@@ -611,6 +617,9 @@ class SchedulerPPMixin:
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
                         next_batch_result,
+                    )
+                    self._pp_prefill_completion_event(
+                        "result_processed", self.mbs[next_mb_id].reqs
                     )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 

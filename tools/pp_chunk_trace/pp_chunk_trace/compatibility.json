@@ -1,0 +1,47 @@
+{
+  "reference_commit": "c1f9a007c2",
+  "methods": [
+    {
+      "class": "SchedulerPPMixin",
+      "method": "init_pp_loop_state",
+      "path": "python/sglang/srt/managers/scheduler_pp_mixin.py",
+      "sha256": "c98e1149de29025c08470e3d62704509c7d6231bc45046f5aa380a339660e356"
+    },
+    {
+      "class": "SchedulerPPMixin",
+      "method": "_pp_recv_proxy_tensors",
+      "path": "python/sglang/srt/managers/scheduler_pp_mixin.py",
+      "sha256": "9296706338ae86a0c62a5cd08499047fe8fee319866822a39ad8d3a194ff95ba"
+    },
+    {
+      "class": "SchedulerPPMixin",
+      "method": "_pp_launch_batch",
+      "path": "python/sglang/srt/managers/scheduler_pp_mixin.py",
+      "sha256": "09f7ce0b40df7f5feb42ff742d7bf74cbf529f67217bcfb7bfb0d8b8721ade0c"
+    },
+    {
+      "class": "SchedulerPPMixin",
+      "method": "_pp_send_proxy_to_next_stage",
+      "path": "python/sglang/srt/managers/scheduler_pp_mixin.py",
+      "sha256": "1573986ec333fd294d362b3e1ee1d2a2a97f682d469db4446e0f0ccd4ea5e0b7"
+    },
+    {
+      "class": "SchedulerPPMixin",
+      "method": "_pp_send_dict_to_next_stage",
+      "path": "python/sglang/srt/managers/scheduler_pp_mixin.py",
+      "sha256": "52e8c80a872efbb1deae7adebfa76ca573c4af1606caa58ab392cad0af819742"
+    },
+    {
+      "class": "SchedulerPPMixin",
+      "method": "_pp_wait_forward_dependencies",
+      "path": "python/sglang/srt/managers/scheduler_pp_mixin.py",
+      "sha256": "81be3ebe90f48ff6e242555637a0a5e692c4a6c23662f6d8e74186e8607ef33c"
+    },
+    {
+      "class": "Scheduler",
+      "method": "run_batch",
+      "path": "python/sglang/srt/managers/scheduler.py",
+      "sha256": "d20d25846cb228245ce7e5f2bc69a79c0da2cb5faebdd0073915bda916b7fe8e"
+    }
+  ]
+}
