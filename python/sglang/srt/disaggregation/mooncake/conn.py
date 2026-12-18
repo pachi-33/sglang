@@ -3366,6 +3366,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if self.enable_deferred_decode_kv_release:
             self.poison_deferred_ack_room(room)
 
+    # Optional PP tracer. Bind to the chunk before the worker can dequeue it.
+    _pp_kv_trace_factory = None
+
     def transfer_worker(
         self,
         queue: FastQueue,
@@ -3383,6 +3386,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         while True:
             kv_chunk: Optional[TransferKVChunk] = None
+            trace_send = None
             try:
                 kv_chunk = queue.get()
                 # teardown() pushes a None sentinel to unblock get() and stop
@@ -3390,6 +3394,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                trace_send = getattr(kv_chunk, "_pp_kv_trace", None)
+                if trace_send is not None:
+                    trace_send("dequeued")
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
@@ -3440,8 +3447,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
                         self._maybe_ack_drained_abort(kv_chunk.room)
+                    if trace_send is not None:
+                        trace_send("skipped")
                     continue
 
+                if trace_send is not None:
+                    trace_send("ready")
                 if (
                     self.enable_staging
                     and staging_strategy is None
@@ -3456,6 +3467,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # When staging transfer is not yet ready (watermark/allocation pending),
                 # the chunk is re-enqueued and we break out of the req loop to retry later.
                 staging_deferred = False
+                send_failed = True
                 for req in reqs_to_be_processed:
                     start_ts = time.perf_counter()
                     if not req.is_dummy:
@@ -3774,6 +3786,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND_SESSION,
                             start_ts,
                         )
+                else:
+                    send_failed = False
 
                 if self.enable_trace:
                     kv_chunk.trace_ctx.trace_slice_end(
@@ -3784,6 +3798,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                 if staging_deferred:
                     continue
+
+                if trace_send is not None:
+                    if send_failed or not all(polls):
+                        trace_send("failed")
+                    elif any(not req.is_dummy for req in reqs_to_be_processed):
+                        trace_send("finished")
+                    else:
+                        trace_send("dummy")
+                    trace_send = None
 
                 # A room started anew since this chunk was counted no longer
                 # counts it: the decrement and the report find nothing.
@@ -3822,6 +3845,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     self._staging_outstanding.pop(kv_chunk.room, None)
 
             except Exception as e:
+                if trace_send is not None:
+                    trace_send("exception")
                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
                 if kv_chunk is not None:
                     self.poison_deferred_ack_room(kv_chunk.room)
@@ -4090,21 +4115,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if trace_ctx is None:
             trace_ctx = TraceNullContext()
 
-        self.transfer_queues[shard_idx].put(
-            TransferKVChunk(
-                room=bootstrap_room,
-                prefill_kv_indices=kv_indices,
-                index_slice=index_slice,
-                is_last_chunk=is_last_chunk,
-                prefill_aux_index=aux_index,
-                state_indices=state_indices,
-                num_kv_tokens=num_kv_tokens,
-                trace_ctx=trace_ctx,
-                wait_event=wait_event,
-                indices_event=indices_event,
-                send_record=self.send_record(bootstrap_room),
-            )
+        kv_chunk = TransferKVChunk(
+            room=bootstrap_room,
+            prefill_kv_indices=kv_indices,
+            index_slice=index_slice,
+            is_last_chunk=is_last_chunk,
+            prefill_aux_index=aux_index,
+            state_indices=state_indices,
+            num_kv_tokens=num_kv_tokens,
+            trace_ctx=trace_ctx,
+            wait_event=wait_event,
+            indices_event=indices_event,
+            send_record=self.send_record(bootstrap_room),
         )
+        factory = getattr(self, "_pp_kv_trace_factory", None)
+        if factory is not None:
+            kv_chunk._pp_kv_trace = factory(kv_chunk)
+            if kv_chunk._pp_kv_trace is not None:
+                kv_chunk._pp_kv_trace("queued")
+        self.transfer_queues[shard_idx].put(kv_chunk)
         self.note_send_enqueued(bootstrap_room)
 
     def get_session_id(self):

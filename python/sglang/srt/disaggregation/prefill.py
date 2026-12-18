@@ -1449,6 +1449,7 @@ class SchedulerDisaggregationPrefillMixin:
 
         # The polls are reduced across ranks in this order.
         transfer_queue = list(self.disagg_prefill_transfer_queue)
+        completion = None
         senders = [req.disagg_kv_sender for req in transfer_queue]
         parallel = get_parallel()
         if parallel.pp_size > 1:
@@ -1465,6 +1466,18 @@ class SchedulerDisaggregationPrefillMixin:
                 P2PTag.DISAGG_TRANSFER_PP_SYNC,
                 release=True,
             )
+            # Use the PP decision, before local sender side effects or release.
+            # Standalone prefill schedulers may not include the PP mixin.
+            completion = getattr(self, "_pp_prefill_completion_event", None)
+            if completion is not None:
+                completion(
+                    "release_ready",
+                    (
+                        req
+                        for req, poll in zip(transfer_queue, polls)
+                        if poll in (KVPoll.Success, KVPoll.Failed)
+                    ),
+                )
             if parallel.pp_rank > 0:
                 for sender, poll in zip(senders, polls):
                     if poll in (KVPoll.Success, KVPoll.Failed):
@@ -1586,6 +1599,8 @@ class SchedulerDisaggregationPrefillMixin:
             )
             self._release_mm_inputs(req)
 
+        if completion is not None and done_reqs:
+            completion("response_enqueued", done_reqs)
         return done_reqs
 
     def handle_inflight_transfer_failure(self: Scheduler, req: Req) -> None:

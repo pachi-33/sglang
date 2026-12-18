@@ -1,0 +1,4 @@
+interface:
+  display_name: "SGLang PP 流水线采集"
+  short_description: "安装与卸载 NPU 打点补丁，配置启动脚本并合并多机 PP 时间线"
+  default_prompt: "使用 $sglang-pp-chunk-trace 检查 P 节点启动脚本，给出多机采集与合并命令。"
