@@ -1,0 +1,4 @@
+interface:
+  display_name: "SGLang PP 流水线采集"
+  short_description: "采集与合并 NPU PP 时间线，解读 chunk、GAP、KV 发送及 MTP 耗时"
+  default_prompt: "使用 $sglang-pp-chunk-trace 检查 P 节点埋点和启动配置，合并采集数据，优先用精简版 trace.json 分析 PP 空档与每个请求的 KV 发送。"

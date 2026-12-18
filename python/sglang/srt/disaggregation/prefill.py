@@ -1449,6 +1449,7 @@ class SchedulerDisaggregationPrefillMixin:
 
         # The polls are reduced across ranks in this order.
         transfer_queue = list(self.disagg_prefill_transfer_queue)
+        completion = None
         senders = [req.disagg_kv_sender for req in transfer_queue]
         parallel = get_parallel()
         if parallel.pp_size > 1:
@@ -1465,6 +1466,18 @@ class SchedulerDisaggregationPrefillMixin:
                 P2PTag.DISAGG_TRANSFER_PP_SYNC,
                 release=True,
             )
+            # Use the PP decision, before local sender side effects or release.
+            # Standalone prefill schedulers may not include the PP mixin.
+            completion = getattr(self, "_pp_prefill_completion_event", None)
+            if completion is not None:
+                completion(
+                    "release_ready",
+                    (
+                        req
+                        for req, poll in zip(transfer_queue, polls)
+                        if poll in (KVPoll.Success, KVPoll.Failed)
+                    ),
+                )
             if parallel.pp_rank > 0:
                 for sender, poll in zip(senders, polls):
                     if poll in (KVPoll.Success, KVPoll.Failed):
@@ -1586,6 +1599,8 @@ class SchedulerDisaggregationPrefillMixin:
             )
             self._release_mm_inputs(req)
 
+        if completion is not None and done_reqs:
+            completion("response_enqueued", done_reqs)
         return done_reqs
 
     def handle_inflight_transfer_failure(self: Scheduler, req: Req) -> None:
@@ -2060,7 +2075,10 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             segments = [(start_idx, end_idx)]
 
+        trace_segment = getattr(self, "_pp_trace_kv_segment", None)
         for seg_start, seg_end in segments:
+            if trace_segment is not None:
+                trace_segment(seg_start)
             is_final_segment = seg_end == end_idx
             raw_kv_indices = self.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, seg_start:seg_end
