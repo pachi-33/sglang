@@ -48,14 +48,29 @@ def _scale_published_ep_size() -> bool:
 
 
 def get_eplb_group() -> torch.distributed.ProcessGroup | None:
-    """Reuse NPU TP for non-elastic, PP=1 EPLB when TP spans WORLD."""
+    """Reuse each PP stage's NPU TP group for non-elastic EPLB when TP == EP."""
     if get_device().device != "npu" or get_exec().moe.elastic_ep_backend is not None:
         return None
     parallel = get_parallel()
-    # Statistics use global ranks and root 0, so TP must cover the whole WORLD.
-    if parallel.pp_size != 1 or parallel.tp_size != torch.distributed.get_world_size():
+    if parallel.tp_size != parallel.moe_ep_size:
         return None
     return parallel.tp_group.device_group
+
+
+def get_eplb_num_nodes(ep_size: int, nnodes: int) -> int:
+    """Return the number of nodes spanned by one EP/EPLB group."""
+    if nnodes <= 1:
+        return 1
+    parallel = get_parallel()
+    if parallel.pp_size <= 1:
+        return nnodes
+    world_size = parallel.tp_size * parallel.pp_size
+    if world_size % nnodes != 0:
+        return 1
+    gpus_per_node = world_size // nnodes
+    if ep_size <= gpus_per_node or ep_size % gpus_per_node != 0:
+        return 1
+    return ep_size // gpus_per_node
 
 
 def _prefer_same_node_experts() -> bool:
@@ -218,7 +233,11 @@ class ExpertLocationMetadata:
         model_config_for_expert_location = common["model_config_for_expert_location"]
         num_physical_experts = common["num_physical_experts"]
         num_groups = model_config_for_expert_location.num_groups
-        num_nodes = 1 if use_flat_topology else get_parallel().nnodes
+        num_nodes = (
+            1
+            if use_flat_topology
+            else get_eplb_num_nodes(common["ep_size"], get_parallel().nnodes)
+        )
 
         from sglang.srt.eplb import eplb_algorithms
 
@@ -693,11 +712,8 @@ def _compute_logical_to_all_physical_map(
     if moe_ep_rank is not None and get_exec().moe.moe_a2a_backend != "none":
         num_local_gpu_physical_experts = num_physical_experts // ep_size
         prefer_same_node = _prefer_same_node_experts()
-        num_gpus_per_node = (
-            get_parallel().ep_size // get_parallel().nnodes
-            if prefer_same_node
-            else None
-        )
+        stage_nnodes = get_eplb_num_nodes(ep_size, get_parallel().nnodes)
+        num_gpus_per_node = ep_size // stage_nnodes if prefer_same_node else None
         num_local_node_physical_experts = (
             num_local_gpu_physical_experts * num_gpus_per_node
             if num_gpus_per_node is not None

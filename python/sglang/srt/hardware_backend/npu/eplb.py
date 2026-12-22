@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 import torch
 import torch.distributed as dist
 
-from sglang.srt.eplb.expert_location import get_eplb_group
+from sglang.srt.eplb.expert_location import get_eplb_group, get_eplb_num_nodes
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location import ExpertLocationMetadata
@@ -74,6 +74,7 @@ def migrate_expert_weights(
     group = get_eplb_group()
     world_size = dist.get_world_size(group)
     _validate_migration_topology(world_size)
+    stage_nnodes = get_eplb_num_nodes(world_size, nnodes)
     adapter = _ExpertWeightAdapter(weights_by_layer, changed_layer_ids, rank)
     # Even an idle rank validates the changed chunk, but needs no scratch buffers.
     if not local_update_plan:
@@ -91,7 +92,7 @@ def migrate_expert_weights(
             old_physical_to_logical_map=old_placement,
             new_physical_to_logical_map=new_placement,
             num_local_physical_experts=old_metadata.num_local_physical_experts,
-            num_gpu_per_node=world_size // nnodes,
+            num_gpu_per_node=world_size // stage_nnodes,
             rank=rank,
             world_size=world_size,
             missing_logical_experts_info=missing_experts,
@@ -110,13 +111,15 @@ def _validate_migration_topology(group_size: int) -> None:
 
     parallel = get_parallel()
     world_size = dist.get_world_size()
-    # TP and WORLD must have the same members and rank numbering.
-    if parallel.pp_size != 1 or not (
-        parallel.tp_size == parallel.moe_ep_size == group_size == world_size
+    # Each PP stage migrates independently over its own TP/EP group.
+    if not (
+        parallel.tp_size == parallel.moe_ep_size == group_size
+        and group_size * parallel.pp_size == world_size
     ):
         raise ValueError(
-            "NPU EPLB requires PP=1 and TP size = EP size = EPLB group size = "
-            f"WORLD size; got PP={parallel.pp_size}, TP={parallel.tp_size}, "
+            "NPU EPLB requires TP size = EP size = EPLB group size and "
+            "EPLB group size * PP size = WORLD size; got "
+            f"PP={parallel.pp_size}, TP={parallel.tp_size}, "
             f"EP={parallel.moe_ep_size}, EPLB group={group_size}, WORLD={world_size}."
         )
 

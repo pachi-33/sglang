@@ -326,6 +326,7 @@ def update_expert_weights_single_layer(
                 world_size=world_size,
                 num_gpu_per_node=num_gpu_per_node,
                 self_node_id=self_node_id,
+                group=group,
             )
 
         if debug:
@@ -439,7 +440,7 @@ def update_expert_weights_single_layer(
                         tensor=_p2p_tensor_view(
                             _get_tensor(temp_buffers, i, dst_expert_location)
                         ),
-                        peer=src_rank,
+                        peer=_resolve_p2p_peer(src_rank, group),
                         group=group,
                     )
                     for i in range(num_tensors)
@@ -490,7 +491,7 @@ def update_expert_weights_single_layer(
                         tensor=_p2p_tensor_view(
                             _get_tensor(send_weights, i, src_expert_location)
                         ),
-                        peer=dst_rank,
+                        peer=_resolve_p2p_peer(dst_rank, group),
                         group=group,
                     )
                     for dst_rank in all_dst_ranks
@@ -681,11 +682,20 @@ def _deduplicate_ordered(arr: List[int]):
     return output
 
 
+def _resolve_p2p_peer(
+    rank: int, group: Optional[torch.distributed.ProcessGroup]
+) -> int:
+    if group is None:
+        return rank
+    return torch.distributed.get_global_rank(group, rank)
+
+
 def _log_p2p_op_metrics(
     p2p_op_infos: List[Tuple[int, List[P2POp]]],
     num_gpu_per_node: int,
     world_size: int,
     self_node_id: int,
+    group: Optional[torch.distributed.ProcessGroup] = None,
 ):
     text = ""
     all_ops = [op for _, ops in p2p_op_infos for op in ops]
@@ -693,7 +703,12 @@ def _log_p2p_op_metrics(
     for direction, ops in _group_by(all_ops, _get_direction_from_op).items():
         nbytes_of_gpu = [0] * world_size
         for op in ops:
-            nbytes_of_gpu[op.peer] += op.tensor.nbytes
+            peer_idx = (
+                op.peer
+                if group is None
+                else torch.distributed.get_group_rank(group, op.peer)
+            )
+            nbytes_of_gpu[peer_idx] += op.tensor.nbytes
         nbytes_of_gpu = torch.tensor(nbytes_of_gpu, dtype=torch.int64)
 
         nbytes_of_node = einops.reduce(

@@ -62,7 +62,17 @@ class TestValidateMigrationTopology(CustomTestCase):
         ):
             eplb._validate_migration_topology(4)
 
-    def test_pipeline_parallel_is_rejected(self):
+    def test_pipeline_parallel_topology_passes(self):
+        with (
+            patch.object(eplb.dist, "get_world_size", return_value=8),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=self._parallel(pp_size=2),
+            ),
+        ):
+            eplb._validate_migration_topology(4)
+
+    def test_pipeline_parallel_world_mismatch_is_rejected(self):
         with (
             patch.object(eplb.dist, "get_world_size", return_value=4),
             patch(
@@ -70,7 +80,7 @@ class TestValidateMigrationTopology(CustomTestCase):
                 return_value=self._parallel(pp_size=2),
             ),
         ):
-            with self.assertRaisesRegex(ValueError, "PP=1"):
+            with self.assertRaisesRegex(ValueError, "WORLD size"):
                 eplb._validate_migration_topology(4)
 
     def test_size_mismatch_is_rejected(self):
@@ -81,6 +91,17 @@ class TestValidateMigrationTopology(CustomTestCase):
             ),
         ):
             with self.assertRaisesRegex(ValueError, "WORLD size"):
+                eplb._validate_migration_topology(4)
+
+    def test_tp_ep_mismatch_is_rejected(self):
+        with (
+            patch.object(eplb.dist, "get_world_size", return_value=4),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=self._parallel(moe_ep_size=2),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "TP size = EP size"):
                 eplb._validate_migration_topology(4)
 
 
@@ -249,6 +270,38 @@ class TestMigrateExpertWeights(CustomTestCase):
         self.assertEqual(kwargs["num_gpu_per_node"], 2)
         self.assertTrue(kwargs["log_metrics"])
 
+    def test_pp_stage_uses_stage_local_gpus_per_node(self):
+        adapter = MagicMock()
+        adapter.create_temp_buffers.return_value = ["buffer"]
+        adapter.make_weight_views.return_value = ["view"]
+        update_layer_fn = MagicMock()
+        parallel = SimpleNamespace(pp_size=2, tp_size=8, moe_ep_size=8)
+        with (
+            patch.object(
+                eplb,
+                "_select_expert_weight_updates",
+                return_value=([0], [(0, [0, 1], [1, 0])]),
+            ),
+            patch.object(eplb, "get_eplb_group", return_value=MagicMock()),
+            patch.object(eplb.dist, "get_world_size", return_value=8),
+            patch.object(eplb, "_validate_migration_topology"),
+            patch(
+                "sglang.srt.eplb.expert_location.get_parallel", return_value=parallel
+            ),
+            patch.object(eplb, "_ExpertWeightAdapter", return_value=adapter),
+        ):
+            eplb.migrate_expert_weights(
+                weights_by_layer={0: [torch.zeros(2, 2)]},
+                old_metadata=SimpleNamespace(num_local_physical_experts=2),
+                new_metadata=SimpleNamespace(num_local_physical_experts=2),
+                layer_ids=[0],
+                nnodes=2,
+                rank=0,
+                log_metrics=False,
+                update_layer_fn=update_layer_fn,
+            )
+        self.assertEqual(update_layer_fn.call_args.kwargs["num_gpu_per_node"], 8)
+
 
 class TestValidatedFullStorageTensor(CustomTestCase):
     def setUp(self):
@@ -380,6 +433,90 @@ class TestPrewarmEplbCommunication(CustomTestCase):
         ):
             eplb.prewarm_eplb_communication()
         torch_empty.assert_not_called()
+
+
+class TestPipelineParallelEplbHelpers(CustomTestCase):
+    def test_get_eplb_group_allows_pp_when_tp_equals_ep(self):
+        from sglang.srt.eplb import expert_location
+
+        stage_group = object()
+        parallel = SimpleNamespace(
+            pp_size=2,
+            tp_size=8,
+            moe_ep_size=8,
+            tp_group=SimpleNamespace(device_group=stage_group),
+        )
+        with (
+            patch.object(
+                expert_location,
+                "get_device",
+                return_value=SimpleNamespace(device="npu"),
+            ),
+            patch.object(
+                expert_location,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(elastic_ep_backend=None)
+                ),
+            ),
+            patch.object(expert_location, "get_parallel", return_value=parallel),
+        ):
+            self.assertIs(expert_location.get_eplb_group(), stage_group)
+
+    def test_get_eplb_num_nodes_scales_per_pp_stage(self):
+        from sglang.srt.eplb import expert_location
+
+        cases = [
+            # (pp_size, tp_size, ep_size, global_nnodes, expected_stage_nnodes)
+            (1, 16, 16, 2, 2),
+            (2, 8, 8, 1, 1),
+            (2, 8, 8, 2, 1),
+            (2, 16, 16, 4, 2),
+        ]
+        for pp_size, tp_size, ep_size, nnodes, expected in cases:
+            with self.subTest(pp_size=pp_size, tp_size=tp_size, nnodes=nnodes):
+                parallel = SimpleNamespace(pp_size=pp_size, tp_size=tp_size)
+                with patch.object(
+                    expert_location, "get_parallel", return_value=parallel
+                ):
+                    self.assertEqual(
+                        expert_location.get_eplb_num_nodes(ep_size, nnodes), expected
+                    )
+
+    def test_resolve_p2p_peer_maps_stage_local_rank_to_global(self):
+        from sglang.srt.eplb import expert_location_updater as updater
+
+        stage1_group = object()
+        with patch.object(
+            torch.distributed,
+            "get_global_rank",
+            side_effect=lambda group, r: r + 8 if group is stage1_group else r,
+        ):
+            self.assertEqual(updater._resolve_p2p_peer(2, None), 2)
+            self.assertEqual(updater._resolve_p2p_peer(2, stage1_group), 10)
+
+    def test_log_p2p_op_metrics_uses_group_rank_for_pp_stage(self):
+        from sglang.srt.eplb import expert_location_updater as updater
+
+        stage1_group = object()
+        op = SimpleNamespace(
+            op=torch.distributed.isend,
+            peer=10,
+            tensor=torch.empty(4, dtype=torch.uint8),
+        )
+        with patch.object(
+            torch.distributed,
+            "get_group_rank",
+            side_effect=lambda group, global_r: global_r - 8,
+        ):
+            # Must not raise IndexError when peer (10) >= group world_size (8).
+            updater._log_p2p_op_metrics(
+                [(0, [op])],
+                num_gpu_per_node=8,
+                world_size=8,
+                self_node_id=0,
+                group=stage1_group,
+            )
 
 
 if __name__ == "__main__":
