@@ -1233,14 +1233,23 @@ class DeepseekV2MoE(nn.Module):
                     leave_output_sum=leave_output_sum,
                 )
         else:
-            if _is_npu and get_moe_a2a_backend().is_ascend_ops():
-                from sglang.srt.hardware_backend.npu.moe.mega_moe_shared import (
-                    try_mega_moe_forward,
-                )
+            if _is_npu:
+                rows = getattr(forward_batch, "npu_zigzag_moe_rows", None)
+                if rows is not None:
+                    return rows.run(
+                        self.forward_deepep,
+                        hidden_states,
+                        forward_batch,
+                        input_ids_global,
+                    )
+                if get_moe_a2a_backend().is_ascend_ops():
+                    from sglang.srt.hardware_backend.npu.moe.mega_moe_shared import (
+                        try_mega_moe_forward,
+                    )
 
-                output = try_mega_moe_forward(self, hidden_states, forward_batch)
-                if output is not None:
-                    return output
+                    output = try_mega_moe_forward(self, hidden_states, forward_batch)
+                    if output is not None:
+                        return output
             return self.forward_deepep(
                 hidden_states, forward_batch, input_ids_global=input_ids_global
             )
