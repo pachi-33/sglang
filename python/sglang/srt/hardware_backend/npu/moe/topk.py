@@ -13,6 +13,7 @@ from sglang.srt.layers.moe.topk import (
     routing_simulation_enabled,
     select_experts,
 )
+from sglang.srt.runtime_context import get_forward
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
@@ -27,6 +28,7 @@ def fused_topk_npu(
     expert_location_dispatch_info: Optional["ExpertLocationDispatchInfo"] = None,
     layer_id: Optional[int] = None,
 ) -> "TopKOutput":
+    mega = get_forward().npu_mega_moe_forward
     use_grouped_topk = topk_config.use_grouped_topk
     renormalize = topk_config.renormalize
     correction_bias = topk_config.correction_bias
@@ -104,9 +106,12 @@ def fused_topk_npu(
             renorm=0 if topk_config.scoring_func == "sigmoid" else renormalize,
             # 1 for sigmoid, 0 for softmax
             norm_type=(0 if topk_config.scoring_func == "softmax" else 1),
+            # MegaMoE adds the unscaled shared expert after the routed sum.
+            # Apply the routed factor here exactly once, before that addition.
             routed_scaling_factor=(
                 topk_config.routed_scaling_factor
                 if topk_config.apply_routed_scaling_factor_on_output
+                or (mega is not None and mega.shared_args is not None)
                 else 1
             ),
             eps=float(1e-20),
@@ -223,13 +228,20 @@ def _finalize_topk_npu(
     )
     # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
     # expert zero can exceed per-expert capacity in fused dispatch backends.
-    _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
+    mega = get_forward().npu_mega_moe_forward
+    padding = None
+    if mega is not None and mega.fast_prep:
+        mega.valid_ids = topk_ids
+        if num_token_non_padded is not None:
+            padding = mega.mask_weights(topk_weights, num_token_non_padded)
+    else:
+        _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
     if recorder.recording:
         recorder_ids = routed_ids
         if num_token_non_padded is not None:
-            rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-            recorder_ids = routed_ids.masked_fill(
-                (rows >= num_token_non_padded)[:, None], -1
-            )
+            if padding is None:
+                rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
+                padding = (rows >= num_token_non_padded)[:, None]
+            recorder_ids = routed_ids.masked_fill(padding, -1)
         recorder.on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)

@@ -1317,6 +1317,11 @@ class Envs:
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.
     SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT = EnvBool(False)
+    # GLM-5 MegaMoE shared experts on Ascend.
+    SGLANG_ENABLE_NPU_MEGA_MOE_SHARED = EnvBool(False)
+    # Optional Ascend per-rank prefill ceiling after CP sharding.
+    # Zero uses the full prefill budget. Oversized inputs fail before launch.
+    SGLANG_NPU_MEGA_MOE_PREFILL_TOKENS_PER_RANK = EnvInt(0)
     SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT = EnvBool(False)
     # Requantize plain block-FP8 (fp32-scale) checkpoints to MXFP8 at load
     # time for arch35 (Ascend 950) Linear and MoE MXFP8 GEMMs. Disabled keeps
@@ -1367,7 +1372,7 @@ class Envs:
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
     # Skip redundant per-layer MegaMoE input sanitizing and capacity padding when
-    # the vendored arch22 ascendc op and standard NPU TopK contract are active.
+    # arch22 or GLM-5 arch35 MXFP8 can reuse valid NPU TopK results.
     # Opt-in for A/B; unsupported configurations fall back to the full prep path.
     SGLANG_NPU_MEGA_MOE_FAST_PREP = EnvBool(False)
     # Optional A3 DeepSeek-V4.1 fusions.

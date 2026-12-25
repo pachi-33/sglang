@@ -310,6 +310,16 @@ def _refresh_arch22_int4_operands(layer, prefix):
             dest.copy_(source)
 
 
+def _scale_to_uint64(scale: torch.Tensor, *, int4: bool = False) -> torch.Tensor:
+    """Convert per-channel scales to CANN's UINT64 layout (FP32 bits in low word)."""
+    if scale.dtype not in (torch.int64, torch.uint64):
+        scale = scale.float().contiguous().view(torch.int32).to(torch.int64)
+        scale = scale & 0xFFFFFFFF
+    if int4:
+        scale = scale.view(torch.int64) | (1 << 46)
+    return scale.view(torch.uint64)
+
+
 def _arch22_expert_args(layer, prefix, int4, quantized, scale_dtype=torch.uint64):
     if int4 and quantized:
         prepared = getattr(layer, f"_prebuilt_mega_moe_{prefix}_operands", None)
@@ -349,13 +359,7 @@ def _make_arch22_expert_args(layer, prefix, int4, quantized, scale_dtype=torch.u
         scale_t = scale.flatten(1).contiguous()
         if scale_t.shape[1] != channels:
             raise ValueError(f"arch22 MegaMoE requires per-channel scales for {prefix}")
-        if scale_t.dtype not in (torch.int64, torch.uint64):
-            # CANN consumes one 64-bit word per scale, with FP32 bits in the low word.
-            scale_t = scale_t.float().contiguous().view(torch.int32).to(torch.int64)
-            scale_t = scale_t & 0xFFFFFFFF
-        if int4:
-            scale_t = scale_t.view(torch.int64) | (1 << 46)
-        scale_buf = scale_t.view(scale_dtype).contiguous()
+        scale_buf = _scale_to_uint64(scale_t, int4=int4).view(scale_dtype).contiguous()
         scales = list(scale_buf.unbind(0))
     if int4 and bias is None:
         raise ValueError(f"arch22 MegaMoE W4A8 requires {prefix} compensation bias")
@@ -585,6 +589,7 @@ def _can_fast_prepare(
         or not quantized
         or not state.valid_topk_ids
         or state.ep_size < 2
+        or (not is_arch35 and not _is_arch22_ascendc_active(mega_moe_fn))
     ):
         return False
     ids, weights = state.topk_ids, state.topk_weights
@@ -930,13 +935,9 @@ def _prepare_inputs_fast(
     if num_token_non_padded is not None:
         mask = _get_active_mask(mask_rows, num_token_non_padded, dsv41_a3=dsv41_a3)
     else:
-        skey = (x.device, rows, mask_rows)
-        mask = _STATIC_ACTIVE_MASKS.get(skey)
-        if mask is None:
-            mask = torch.zeros((mask_rows,), dtype=torch.int8, device=x.device)
-            if rows > 0:
-                mask[:rows] = 1
-            _STATIC_ACTIVE_MASKS[skey] = mask
+        # The provider path does not accept an active mask when every row is
+        # active. Keep the historical None contract for this case.
+        mask = None
     return x.contiguous(), ids, weights, mask
 
 
@@ -1017,7 +1018,8 @@ def run_mega_moe(
             f"on {'arch35' if is_arch35 else 'arch22'}"
         )
 
-    shared_kwargs = {}
+    mega = getattr(get_forward(), "npu_mega_moe_forward", None)
+    shared_kwargs = mega.shared_args if mega is not None and mega.shared_args else {}
     routed_scale = 1.0
     dsv41_a3 = getattr(layer, "_dsv41_a3", False)
     if dsv41_a3 and int4 and _is_arch22_ascendc_active(mega_moe):
@@ -1032,7 +1034,13 @@ def run_mega_moe(
                 "shared_expert_quant_out_dtype": torch.int8,
             }
     num_token_non_padded = _resolve_num_token_non_padded()
-    if _can_fast_prepare(
+    # Only skip sanitization for the exact IDs finalized by this arch35 gate.
+    # Empty ranks still need a dummy row.
+    if is_arch35 and mega is not None and rows and mega.valid_ids is state.topk_ids:
+        x, ids, weights, mask = mega.prepare_inputs(
+            x, state.topk_ids, state.topk_weights
+        )
+    elif _can_fast_prepare(
         x,
         state,
         config,
